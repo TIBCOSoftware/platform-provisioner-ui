@@ -17,7 +17,6 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { mount } from "@vue/test-utils";
 import { setActivePinia, createPinia } from "pinia";
 import yamlView from "./yamlView.vue";
-import { useMainStore } from "@/stores/store";
 
 vi.mock("../utils", () => ({
   default: {
@@ -30,6 +29,14 @@ vi.mock("../utils", () => ({
 
 vi.mock("vue3-toastify", () => ({
   toast: { success: vi.fn(), error: vi.fn() }
+}));
+
+// yamlView calls useRoute() and reads route.query.title in the run-confirm
+// dialog. The component is mounted in isolation (no router plugin), so stub
+// vue-router here — otherwise useRoute() is undefined and the dialog throws
+// "Cannot read properties of undefined (reading 'query')".
+vi.mock("vue-router", () => ({
+  useRoute: () => ({ query: {} })
 }));
 
 describe("yamlView", () => {

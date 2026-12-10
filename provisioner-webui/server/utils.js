@@ -129,6 +129,82 @@ const simpleHelmChartUrlToFileName = function(helmChartUrl, sep = "_") {
   return `${owner}${sep}${repo}${sep}${branch}${sep}${fileName}`.toLowerCase();
 }
 
+// Hosts we are willing to fetch a user-supplied helm chart file from.
+// Helm chart index.yaml files only ever live on GitHub (public github.com or the
+// TIBCO internal repo on raw.githubusercontent.com), so we hard-restrict to these.
+const ALLOWED_HELM_CHART_HOSTS = new Set([
+  "github.com",
+  "raw.githubusercontent.com",
+]);
+
+/**
+ * Validate that a user-supplied helm chart URL is safe to fetch (anti-SSRF).
+ * Only https:// URLs pointing at a GitHub host are permitted; everything else
+ * (other schemes, internal IPs/hosts, cloud metadata endpoints, malformed URLs)
+ * is rejected. This prevents unauthenticated full-URL SSRF via helmChartUrl.
+ * @param {string} helmChartUrl - The user-supplied URL to validate.
+ * @returns {boolean} true if the URL is an allowed GitHub https URL.
+ */
+const isAllowedHelmChartUrl = function(helmChartUrl) {
+  if (!helmChartUrl || typeof helmChartUrl !== "string") {
+    return false;
+  }
+  let url;
+  try {
+    url = new URL(helmChartUrl);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "https:") {
+    return false;
+  }
+  // Reject non-default ports: GitHub only serves on 443, so a custom port would
+  // only broaden egress. (new URL() already normalizes the host to lowercase
+  // ASCII/punycode, which defeats case, userinfo "@" and IDN-homograph tricks.)
+  if (url.port !== "" && url.port !== "443") {
+    return false;
+  }
+  return ALLOWED_HELM_CHART_HOSTS.has(url.hostname.toLowerCase());
+}
+
+/**
+ * Sanitize a post-login redirect target to prevent open-redirect attacks.
+ * Only same-origin, root-relative paths are allowed; anything else (absolute
+ * URLs like "https://evil.com", protocol-relative URLs like "//evil.com", or
+ * backslash variants like "/\evil.com" that browsers may normalize into a
+ * cross-origin redirect) falls back to "/".
+ * @param {string} rawUrl - The untrusted callback URL (e.g. from a query param).
+ * @returns {string} A safe same-origin path, or "/" when the input is unsafe.
+ */
+const getSafeCallbackUrl = function (rawUrl) {
+  if (typeof rawUrl !== "string" || rawUrl.length === 0) {
+    return "/";
+  }
+  // Reject control characters (incl. TAB/CR/LF) outright. Browsers strip these
+  // from a URL before parsing, so "/\t/evil.com" would collapse to "//evil.com"
+  // (cross-origin). Rejecting keeps this helper self-contained and safe at any
+  // redirect sink, not just Koa's (which happens to percent-encode them).
+  if (Array.from(rawUrl).some(c => c.charCodeAt(0) <= 0x1f || c.charCodeAt(0) === 0x7f)) {
+    return "/";
+  }
+  // The RAW input must already be root-relative (a single leading "/"). Reject
+  // anything else up front — absolute URLs ("https://evil.com") and even a
+  // leading backslash ("\evil.com") that would otherwise be coerced into a
+  // path — so we only ever pass through genuinely same-origin input.
+  if (rawUrl.charCodeAt(0) !== 0x2f) {
+    return "/";
+  }
+  // Normalize backslashes so "/\evil.com" can't be reinterpreted by the browser
+  // into a protocol-relative (cross-origin) URL, then reject "//host".
+  const normalized = rawUrl.replace(/\\/g, "/");
+  if (normalized.charCodeAt(1) === 0x2f) {
+    return "/";
+  }
+  // Same-origin root-relative path (incl. host-looking "/evil.com") preserved
+  // with its query and hash.
+  return normalized;
+};
+
 /**
  * Fetch a helm chart file from GitHub, supports ETag for caching
  * @param {string} helmChartUrl - The URL of the helm chart file from GitHub to fetch,
@@ -138,6 +214,13 @@ const simpleHelmChartUrlToFileName = function(helmChartUrl, sep = "_") {
  * @returns {Promise<axios.AxiosResponse<any>>}
  */
 const fetchHelmChartFile = async function(helmChartUrl, token = "", etag = "") {
+  // Defense-in-depth: never issue a request to a non-allowlisted URL, even if a
+  // caller forgot to validate. Callers should reject with 400 before reaching here.
+  if (!isAllowedHelmChartUrl(helmChartUrl)) {
+    const err = new Error(`Refusing to fetch disallowed helm chart URL: ${helmChartUrl}`);
+    err.statusCode = 400;
+    throw err;
+  }
   // if the url is a GitHub url, change it to raw.githubusercontent.com format
   if (!helmChartUrl.includes("raw.githubusercontent.com")) {
     helmChartUrl = helmChartUrl
@@ -157,6 +240,11 @@ const fetchHelmChartFile = async function(helmChartUrl, token = "", etag = "") {
   return axios.get(helmChartUrl, {
     headers: headers,
     responseType: "text",
+    // Do not follow redirects (anti-SSRF): the allowlist only validates the initial
+    // URL, so a 30x from an allowlisted GitHub host to an internal address would
+    // otherwise reintroduce SSRF. The github.com -> raw.githubusercontent.com rewrite
+    // above returns the file body directly with 200, so the normal path never redirects.
+    maxRedirects: 0,
     validateStatus: (status) => {
       return status === 200 || status === 304;
     }
@@ -192,6 +280,8 @@ module.exports = {
   parseBasicAuth: parseBasicAuth,
   authenticateUser: authenticateUser,
   simpleHelmChartUrlToFileName: simpleHelmChartUrlToFileName,
+  getSafeCallbackUrl: getSafeCallbackUrl,
+  isAllowedHelmChartUrl: isAllowedHelmChartUrl,
   fetchHelmChartFile: fetchHelmChartFile,
   saveHelmChartFile: saveHelmChartFile,
 };

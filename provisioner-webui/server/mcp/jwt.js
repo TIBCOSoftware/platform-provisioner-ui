@@ -16,13 +16,39 @@
 'use strict';
 
 const jwt = require('jsonwebtoken');
-const crypto = require('crypto');
+const { signingKeys } = require('../secret');
 
-const SECRET = process.env.MCP_JWT_SECRET || process.env.GIT_COMMIT || 'dev';
+// JWT signing keys — MUST be secret and unpredictable. Read MCP_JWT_SECRET
+// (from a Kubernetes Secret), else a random per-process key is generated.
+// Never derive from a publicly-disclosed value such as GIT_COMMIT.
+// A comma-separated MCP_JWT_SECRET enables key rotation, mirroring SESSION_SECRET:
+// sign with the first (primary) key, but verify against ANY configured key so a
+// rotation doesn't invalidate tokens signed with the previous key.
+const KEYS = signingKeys('MCP_JWT_SECRET');
+const SIGNING_KEY = KEYS[0];
 const ACCESS_TOKEN_EXPIRY = '8h';
-const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const REFRESH_TOKEN_EXPIRY = '30d';
 
-const refreshTokens = new Map();
+// token_use pins each JWT to a single purpose so one artifact can never be
+// replayed as another (they all share SIGNING_KEY). A refresh token or the
+// public client_id must NOT pass as a bearer access token, and vice versa.
+const TOKEN_USE_ACCESS = 'access';
+const TOKEN_USE_REFRESH = 'refresh';
+const TOKEN_USE_CLIENT = 'client';
+
+// Verify against each configured key so a rotated-out (but still-valid) token
+// keeps working. Throws the last error only if NO key verifies.
+function verifyWithAnyKey(token) {
+  let lastErr;
+  for (const key of KEYS) {
+    try {
+      return jwt.verify(token, key, { algorithms: ['HS256'] });
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
 
 function createAccessToken(payload) {
   return jwt.sign(
@@ -32,37 +58,81 @@ function createAccessToken(payload) {
       name: payload.name,
       client_id: payload.client_id,
       scope: payload.scope,
+      token_use: TOKEN_USE_ACCESS,
     },
-    SECRET,
+    SIGNING_KEY,
     { algorithm: 'HS256', expiresIn: ACCESS_TOKEN_EXPIRY },
   );
 }
 
 function verifyAccessToken(token) {
-  return jwt.verify(token, SECRET, { algorithms: ['HS256'] });
+  const decoded = verifyWithAnyKey(token);
+  // Reject a refresh token or the public client_id (both signed with the same key)
+  // being replayed as a bearer access token — they carry token_use 'refresh'/'client'.
+  // A token with NO token_use stays accepted: this is what keeps a plain access token
+  // (incl. one signed out-of-band with the configured secret, e.g. the TPSEC-79 key
+  // tests) valid, and requiring token_use here would add no security — forging a
+  // claimless token already needs SIGNING_KEY, and a key holder could just as easily
+  // set token_use:'access'.
+  if (decoded.token_use && decoded.token_use !== TOKEN_USE_ACCESS) {
+    throw new jwt.JsonWebTokenError('unexpected token_use');
+  }
+  return decoded;
 }
 
+// Refresh tokens are stateless, signed JWTs (not a server-side Map): they survive
+// pod restarts, redeploys and multiple replicas as long as MCP_JWT_SECRET is
+// stable — so a client authenticates once and then silently refreshes for the
+// token's full lifetime with no interactive re-auth (PCP-22798). Trade-off: no
+// server-side single-use/reuse-detection — a refresh token stays valid until it
+// expires (rotation on use still issues a fresh one to slide the window).
 function createRefreshToken(email, clientId) {
-  const token = crypto.randomBytes(48).toString('hex');
-  refreshTokens.set(token, {
-    email,
-    clientId,
-    expiresAt: Date.now() + REFRESH_TOKEN_TTL_MS,
-  });
-  return token;
+  return jwt.sign(
+    { sub: email, email, clientId, token_use: TOKEN_USE_REFRESH },
+    SIGNING_KEY,
+    { algorithm: 'HS256', expiresIn: REFRESH_TOKEN_EXPIRY },
+  );
 }
 
-function consumeRefreshToken(token) {
-  const entry = refreshTokens.get(token);
-  if (!entry) return null;
-  refreshTokens.delete(token);
-  if (Date.now() > entry.expiresAt) return null;
-  return { email: entry.email, clientId: entry.clientId };
+function verifyRefreshToken(token) {
+  try {
+    const decoded = verifyWithAnyKey(token);
+    if (decoded.token_use !== TOKEN_USE_REFRESH) return null;
+    return { email: decoded.email, clientId: decoded.clientId };
+  } catch {
+    return null;
+  }
+}
+
+// The client_id is itself a stateless, signed JWT that self-encodes the client's
+// registered redirect_uris — so a DCR registration survives restarts/redeploys
+// with no server-side client store (PCP-22798, root cause 1). It is not secret
+// (returned by /oauth/register and sent on /oauth/authorize); integrity, not
+// confidentiality, is what matters — its redirect_uris cannot be forged/tampered
+// without SIGNING_KEY. No expiry: a registered client stays usable indefinitely.
+function createClientId(metadata) {
+  return jwt.sign(
+    { redirect_uris: metadata.redirect_uris, client_name: metadata.client_name, token_use: TOKEN_USE_CLIENT },
+    SIGNING_KEY,
+    { algorithm: 'HS256' },
+  );
+}
+
+function verifyClientId(clientId) {
+  try {
+    const decoded = verifyWithAnyKey(clientId);
+    if (decoded.token_use !== TOKEN_USE_CLIENT) return null;
+    return { redirect_uris: decoded.redirect_uris, client_name: decoded.client_name };
+  } catch {
+    return null;
+  }
 }
 
 module.exports = {
   createAccessToken,
   verifyAccessToken,
   createRefreshToken,
-  consumeRefreshToken,
+  verifyRefreshToken,
+  createClientId,
+  verifyClientId,
 };

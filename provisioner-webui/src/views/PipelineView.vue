@@ -195,10 +195,15 @@ const formatPipelineGroups = (groups: PIPELINE_GROUPS[], options: PIPELINE_OPTIO
   }
   return groups;
 };
-const formatPipelineOptions = (yamlContent: YAML_EDITOR_CONTENT, options: PIPELINE_OPTION[]) => {
+// `pendingValues`: form writes still waiting in their debounce (store.pendingOptionValues). Those
+// fields keep their in-form value; otherwise another field landing in the YAML would reset a
+// field the user is typing in. The pending write lands afterwards and syncs it as usual.
+const formatPipelineOptions = (yamlContent: YAML_EDITOR_CONTENT, options: PIPELINE_OPTION[], pendingValues: Record<string, unknown> = {}) => {
   (options || []).forEach((option) => {
-    const defaultValue = _.get(yamlContent, option.reference);
-    option.value = formatDataType(option.type, defaultValue);
+    if (!Object.prototype.hasOwnProperty.call(pendingValues, option.reference)) {
+      const defaultValue = _.get(yamlContent, option.reference);
+      option.value = formatDataType(option.type, defaultValue);
+    }
     if (option.description) {
       option.description = DOMPurify.sanitize(option.description, {
         USE_PROFILES: { html: true },
@@ -296,7 +301,7 @@ const onPipelineOptionChange = (pipelineOption: PIPELINE_OPTION) => {
 // Handle the change of the YAML editor
 const onYamlEditorChange = (content: YAML_EDITOR_CONTENT) => {
   pipelineGroups.value = pipelineGroups.value.map((group) => {
-    group.options = formatPipelineOptions(content, group.options);
+    group.options = formatPipelineOptions(content, group.options, store.pendingOptionValues);
     return group;
   });
   validateYAMLContent();
@@ -362,10 +367,12 @@ watch(
 
 watch(
   () => store.changedPipelineOptionField.value || store.changedPipelineOptionField.values,
-  (newValue) => {
+  () => {
     onPipelineOptionChange(store.changedPipelineOptionField);
   },
-  { deep: true }
+  // "sync": changedPipelineOptionField is a single slot, and the form debounces per field, so
+  // two fields can be written in the same tick. A batched watcher would only see the last one.
+  { deep: true, flush: "sync" }
 );
 
 watch(

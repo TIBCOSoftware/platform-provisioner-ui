@@ -69,6 +69,12 @@ if (fs.existsSync(config)) {
 const configMap = require('./configmap');
 configMap.init();
 
+// Poll the Helm repo indexes users have actually asked for, so a new chart
+// build shows up on its own instead of waiting for somebody to notice the list
+// is stale and click "Reload file".
+const helmChartRefresh = require('./helmChartRefresh');
+helmChartRefresh.start();
+
 let passport = null;
 
 if (!isOnPrem) {

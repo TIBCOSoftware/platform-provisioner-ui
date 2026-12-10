@@ -57,7 +57,7 @@ Re-authorization is quick: if the user's SAML IdP session is still active, the b
 | `server/mcp/jwt.js` | JWT token management (access: 8h, refresh: 30d) |
 | `server/mcp/oauth.js` | OAuth2 authorization server (metadata, registration, auth code, token exchange) |
 | `server/mcp/auth-middleware.js` | Bearer token validation with RFC 9728 `resource_metadata` discovery |
-| `server/mcp/server.js` | MCP server with 14 tools via Streamable HTTP transport |
+| `server/mcp/server.js` | MCP server with 15 tools via Streamable HTTP transport |
 | `server/routes/mcp.js` | Koa route mounting (public OAuth + secure MCP endpoints) |
 
 ### OAuth Endpoints
@@ -70,7 +70,7 @@ Re-authorization is quick: if the user's SAML IdP session is still active, the b
 | `/oauth/authorize` | GET | Authorization Code + PKCE (SAML SSO or mock user) |
 | `/oauth/token` | POST | Token exchange + refresh |
 
-### MCP Tools (14)
+### MCP Tools (15)
 
 | Tool | Input | Purpose |
 |------|-------|---------|
@@ -82,12 +82,15 @@ Re-authorization is quick: if the user's SAML IdP session is still active, the b
 | `createPipelineRun` | `{ pipeline, account, region, content, note? }` | Create and run a pipeline |
 | `stopPipelineRun` | `{ pipelineRunId }` | Cancel running pipeline |
 | `deletePipelineRun` | `{ pipelineRunId }` | Delete pipeline run |
+| `listTestReports` | `{ pipelineRunId }` | Post-install test reports the run uploaded (one per test package and console run, as on the Status page): `state`, then per report `package`, `runId`, `outcome`, `counts`, and signed `reportUrl` / `bundleUrl` (see below) |
 | `loadRecipe` | `{ deployType }` | Load a **user-draft** recipe from a `deploy-<type>` ConfigMap (only recipes previously written by `saveRecipe`) |
 | `listRecipes` | `{}` | List the **published** recipe templates by title (mirrors the UI catalog); pass a title to `getRecipe` |
 | `getRecipe` | `{ title, pipeline? }` | Fetch a **published** recipe template by title — same payload as REST `GET /cic2/public/v1/recipe?title=`, over per-user OAuth (no team `PROVISIONER_API_KEY`). **Large response** (~22KB bundled, ~88KB for `deploy-tp-on-prem-gcp-k3s`, may grow): consume via the `provisioner-mcp.py get-recipe --title … -o <file>` subprocess wrapper, not as an inline agent call |
 | `saveRecipe` | `{ account, region, deployType, content }` | Save recipe configuration |
 | `getTaskRunDetails` | `{ taskRunId }` | Task run details |
 | `getContainerLog` | `{ pod, container, tailLines? }` | Container logs |
+
+> **`listTestReports` download URLs (PCP-28261):** the console bundle is tens of MB, so the tool returns URLs, not bytes. `bundleUrl` is `<base>/cic2-ws/v1/test-report-files/<token>/bundle.tar.gz` — the same `.tar.gz` as the Status page **Download** button — and `reportUrl` the report's `report.html`. The token names the run, the report and the caller, is scoped to the bundle (a `report.html` token cannot fetch it, nor a bundle token a report file), expires after **15 minutes** (`reportUrl`: 8 hours), and every request is still authorized as that user against the run's account, so the URL needs no cookie or bearer token: fetch it right away with `curl -fLo bundle.tar.gz "<bundleUrl>"`. **The URLs are credentials** — do not paste them into logs, tickets or comments. An expired or tampered token returns 403; call the tool again for fresh URLs. Only the MCP tool is handed bundle URLs; the Status page listing is not (it downloads through its cookie route). `<base>` is `MCP_BASE_URL`, else the request's (forwarded) origin. `state` is `ready`, `none` (no report uploaded), `pending` (run not finished), `disabled` (no reports bucket) or `error`.
 
 > **`getRecipe` vs `loadRecipe`:** `getRecipe` reads the **published** recipe catalog (the templates the UI lists, served by the same in-process lookup as the REST `/recipe` endpoint — `menuContent` → recipe YAML). `loadRecipe` reads a **user draft** previously persisted by `saveRecipe`. `getRecipe` closes the one-auth gap: a caller holding only per-user MCP OAuth can now fetch the template (then trigger + monitor) without the shared team key.
 
@@ -96,7 +99,7 @@ Re-authorization is quick: if the user's SAML IdP session is still active, the b
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `MCP_ENABLED` | No | `true` | Kill switch to disable MCP |
-| `MCP_JWT_SECRET` | Recommended | `GIT_COMMIT` or `dev` | JWT signing secret |
+| `MCP_JWT_SECRET` | Recommended | random per-process | JWT signing secret. If unset, the server generates a random secret at startup (tokens do not survive restarts/replicas). Never a public value such as `GIT_COMMIT`. |
 | `MCP_BASE_URL` | No | Auto from Host header | Base URL for OAuth metadata |
 
 ### Helm Chart
@@ -106,7 +109,7 @@ The Helm chart exposes MCP config via `values.yaml`:
 ```yaml
 guiConfig:
   mcpEnabled: "true"
-  mcpJwtSecret: ""    # defaults to GIT_COMMIT in code
+  mcpJwtSecret: ""    # empty => server generates a random per-process secret
 ```
 
 Staging does not need explicit configuration — defaults are sufficient.
@@ -135,8 +138,10 @@ Label value is the email prefix (before `@`), sanitized for K8s label rules (alp
 
 ### Staging-Specific Notes
 
-- `MCP_ENABLED` and `MCP_JWT_SECRET` do not need ArgoCD config (defaults work)
-- Docker image build injects `GIT_COMMIT` as build arg, used as JWT secret fallback
+- `MCP_ENABLED` does not need ArgoCD config (default works)
+- `MCP_JWT_SECRET`, if unset, defaults to a random per-process secret. Set it
+  explicitly (e.g. from a Kubernetes Secret) when MCP tokens must survive a
+  restart or be shared across replicas. It is never derived from `GIT_COMMIT`.
 
 ## User Setup Guide
 
@@ -249,6 +254,8 @@ Claude Code v2.1.141+ has a known bug where the browser does not auto-open for O
 | `server/mcp/oauth.test.js` | Metadata, client registration, auth code, PKCE, token exchange |
 | `server/mcp/auth-middleware.test.js` | Valid token, missing/invalid/expired token → 401, resource_metadata header |
 | `server/mcp/server.test.js` | `getRecipe`/`listRecipes` tool registration, arg forwarding, payload + not-found error mapping |
+| `server/mcp/server.authz.test.js` | Per-account authorization of the run-scoped tools, incl. `listTestReports` (denied like `getPipelineRun`; absolute signed URLs for an owned run) |
+| `server/testReports.test.js` / `server/routes/ws.test.js` | Signed test-report links, incl. the `bundle.tar.gz` bundle download (valid, expired, tampered, no bundle) |
 | `server/configmap.test.js` | `findConfigByTitle` / `getRecipeByTitle` / `listRecipes` recipe lookup (shared by REST + MCP) |
 
 Run: `npx vitest run --config vitest.server.config.ts` (from `provisioner-webui/`)

@@ -84,9 +84,11 @@ index.beforeEach((to, from, next) => {
     // if not login, redirect to login page.
     utils
       .loggedIn()
-      .then((user) => {
+      .then(() => {
+        // The account is resolved server-side from the authenticated session
+        // user; do not pass a client-supplied email (see TPSEC-107).
         return utils
-          .httpGet("/cic2-ws/v1/getAccountBySsoUser?email=" + user.email)
+          .httpGet("/cic2-ws/v1/getAccountBySsoUser")
           .then((account) => {
             if (account?.length > 0) {
               next();
@@ -99,8 +101,12 @@ index.beforeEach((to, from, next) => {
           });
       })
       .catch(() => {
-        // Note: when the current page is root page or error page, callbackUrl should be empty
-        const callbackUrl = ["/", "/error"].includes(window.location.pathname) ? "" : encodeURIComponent(window.location.href);
+        // Note: when the current page is root page or error page, callbackUrl should be empty.
+        // Use a same-origin ROOT-RELATIVE path (not the absolute href) so it passes
+        // getSafeCallbackUrl's open-redirect allowlist and the deep link is preserved
+        // after login (TPSEC-117 follow-up: an absolute URL would be rejected -> "/").
+        const relativeTarget = window.location.pathname + window.location.search + window.location.hash;
+        const callbackUrl = ["/", "/error"].includes(window.location.pathname) ? "" : encodeURIComponent(relativeTarget);
         next("/login" + (callbackUrl ? "?callbackUrl=" + callbackUrl : ""));
       });
   } else {

@@ -15,7 +15,11 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import axios from "axios";
-import { formatDataType, resetObjectAndAssign, toHashKey } from "./utils";
+import { formatDataType, resetObjectAndAssign, toHashKey, getSafeCallbackUrl } from "./utils";
+// Shared parity fixture — the SAME cases drive the server suite
+// (server/utils.test.js). If the two getSafeCallbackUrl copies diverge, one
+// side's parity test fails in CI (TPSEC-117 drift guard).
+import safeCallbackCases from "../test-fixtures/safe-callback-url.cases.json";
 
 vi.mock("axios");
 vi.mock("vue3-toastify", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
@@ -124,6 +128,56 @@ describe("toHashKey", () => {
   });
 });
 
+describe("getSafeCallbackUrl", () => {
+  it("keeps a legitimate same-origin path (incl. host-looking) with query/hash", () => {
+    expect(getSafeCallbackUrl("/pipelines")).toBe("/pipelines");
+    expect(getSafeCallbackUrl("/a/b?x=1#h")).toBe("/a/b?x=1#h");
+    expect(getSafeCallbackUrl("/evil.com")).toBe("/evil.com");
+    expect(getSafeCallbackUrl("/")).toBe("/");
+  });
+
+  // Regression: TPSEC-117 client-side open redirect via callbackUrl (LoginView).
+  it("neutralizes absolute and scheme/case-variant URLs to /", () => {
+    expect(getSafeCallbackUrl("https://evil.com")).toBe("/");
+    expect(getSafeCallbackUrl("http://evil.com/steal")).toBe("/");
+    expect(getSafeCallbackUrl("https:evil.com")).toBe("/");
+    expect(getSafeCallbackUrl("HTTPS://evil.com")).toBe("/");
+  });
+
+  it("neutralizes protocol-relative and backslash variants to /", () => {
+    expect(getSafeCallbackUrl("//evil.com")).toBe("/");
+    expect(getSafeCallbackUrl("/\\evil.com")).toBe("/");
+    expect(getSafeCallbackUrl("\\/evil.com")).toBe("/");
+    expect(getSafeCallbackUrl("/\\/evil.com")).toBe("/");
+    // leading backslash must be rejected, not coerced into "/evil.com"
+    expect(getSafeCallbackUrl("\\evil.com")).toBe("/");
+  });
+
+  it("neutralizes control-char variants browsers strip to /", () => {
+    expect(getSafeCallbackUrl("/\t/evil.com")).toBe("/");
+    expect(getSafeCallbackUrl("/\n/evil.com")).toBe("/");
+    expect(getSafeCallbackUrl("\t//evil.com")).toBe("/");
+  });
+
+  it("falls back to / for empty, non-string, array or nullish input", () => {
+    expect(getSafeCallbackUrl("")).toBe("/");
+    expect(getSafeCallbackUrl(undefined)).toBe("/");
+    expect(getSafeCallbackUrl(null)).toBe("/");
+    expect(getSafeCallbackUrl(["/a", "/b"])).toBe("/");
+    expect(getSafeCallbackUrl("evil.com")).toBe("/");
+  });
+});
+
+// TPSEC-117 drift guard: the client sanitizer must produce the SAME result as
+// the server copy (server/utils.js) for every shared fixture case.
+describe("getSafeCallbackUrl parity (shared fixture)", () => {
+  for (const c of safeCallbackCases as Array<{ desc: string; input: unknown; expected: string }>) {
+    it(c.desc, () => {
+      expect(getSafeCallbackUrl(c.input as string)).toBe(c.expected);
+    });
+  }
+});
+
 describe("buildPublicApiUrl", () => {
   // We need to import the default export to test this
   let utils: typeof import("./utils").default;
@@ -212,5 +266,69 @@ describe("getTaskRunById", () => {
 
     await utils.getTaskRunById("task-1");
     expect(axios.get).toHaveBeenCalledWith("/cic2-ws/v1/taskruns/task-1", undefined);
+  });
+});
+
+describe("getTestReports", () => {
+  let utils: typeof import("./utils").default;
+  let TIMEOUT: number;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    const mod = await import("./utils");
+    utils = mod.default;
+    TIMEOUT = mod.TEST_REPORTS_TIMEOUT_MS;
+    vi.mocked(axios.get).mockResolvedValue({ data: { state: "none", reports: [] } });
+  });
+
+  it("gives the status-page request a timeout, so a slow S3 cannot hold a browser connection", async () => {
+    await utils.getTestReports("run 1");
+    expect(axios.get).toHaveBeenCalledWith("/cic2-ws/v1/pipelineruns/run%201/test-reports", { timeout: TIMEOUT });
+    expect(TIMEOUT).toBeGreaterThan(0);
+  });
+
+  it("keeps the caller's config, and never goes without a timeout", async () => {
+    const controller = new AbortController();
+    await utils.getTestReports("r", { signal: controller.signal });
+    await utils.getTestReports("r", { timeout: 0 });
+    await utils.getTestReports("r", { timeout: 5000 });
+    const configs = vi.mocked(axios.get).mock.calls.map(([, config]) => config);
+    expect(configs).toEqual([{ timeout: TIMEOUT, signal: controller.signal }, { timeout: TIMEOUT }, { timeout: 5000 }]);
+  });
+});
+
+describe("getFailureAnalysis", () => {
+  let utils: typeof import("./utils").default;
+  let SUMMARY_TIMEOUT: number;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    const mod = await import("./utils");
+    utils = mod.default;
+    SUMMARY_TIMEOUT = mod.FAILURE_ANALYSIS_SUMMARY_TIMEOUT_MS;
+    vi.mocked(axios.get).mockResolvedValue({ data: { state: "none" } });
+  });
+
+  it("gives the status-page summary request a timeout, so a slow S3 cannot hold it open (PCP-27624)", async () => {
+    await utils.getFailureAnalysis("run-1", true);
+    expect(axios.get).toHaveBeenCalledWith("/cic2-ws/v1/pipelineruns/run-1/analysis?summary=true", { timeout: SUMMARY_TIMEOUT });
+    expect(SUMMARY_TIMEOUT).toBeGreaterThan(0);
+  });
+
+  it("keeps the caller's config on top of the summary timeout", async () => {
+    const controller = new AbortController();
+    await utils.getFailureAnalysis("run-1", true, { signal: controller.signal });
+    expect(axios.get).toHaveBeenCalledWith("/cic2-ws/v1/pipelineruns/run-1/analysis?summary=true", { timeout: SUMMARY_TIMEOUT, signal: controller.signal });
+  });
+
+  it("is never left without a timeout, even when the caller passes timeout: undefined or 0", async () => {
+    await utils.getFailureAnalysis("run-1", true, { timeout: undefined });
+    await utils.getFailureAnalysis("run-1", true, { timeout: 0 });
+    vi.mocked(axios.get).mock.calls.forEach(([, config]) => expect(config?.timeout).toBe(SUMMARY_TIMEOUT));
+  });
+
+  it("leaves the full analysis request (dialog) as it was", async () => {
+    await utils.getFailureAnalysis("run 1");
+    expect(axios.get).toHaveBeenCalledWith("/cic2-ws/v1/pipelineruns/run%201/analysis", undefined);
   });
 });

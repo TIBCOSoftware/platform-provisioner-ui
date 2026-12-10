@@ -18,6 +18,8 @@
 # Declare variables to be passed into your templates.
 
 replicaCount: 1
+# The default of 10 leaves a long tail of dead ReplicaSets behind.
+revisionHistoryLimit: 3
 
 image:
   repository: ghcr.io/tibcosoftware/platform-provisioner-ui/platform-provisioner-ui
@@ -140,6 +142,28 @@ httpRoutes: {}
   #             port: 8080
 
 resources: {}
+
+# Keep the chart-version pickers current by polling a Helm repo index in the
+# background. Without it the list is frozen at whatever was published when the
+# pod started, until someone clicks "Reload file" on the welcome page.
+#
+# OFF by default, and deliberately so: this is the only outbound call the UI
+# makes on its own, and an air-gapped or egress-restricted install must never
+# make it. Enabling it is an explicit decision.
+helmIndexRefresh:
+  enabled: "false"
+  # Comma-separated index URLs, e.g.
+  #   "https://github.com/tibco/tp-helm-charts/blob/gh-pages/index.yaml"
+  # Only https github.com / raw.githubusercontent.com URLs are accepted.
+  # Write it exactly as it appears in the UI: only the github.com /blob/ form is
+  # parsed structurally, so the raw.githubusercontent.com spelling of the same
+  # file resolves to a DIFFERENT local cache file and the refresh would update
+  # something nobody reads.
+  urls: ""
+  # A private index needs a token with `repo` / `contents:read`. Prefer
+  # tokenSecretRef (an existing Secret); `token` is an inline fallback.
+  tokenSecretRef: {}
+  token: ""
   # We usually recommend not to specify default resources and to leave this as a conscious
   # choice for the user. This also increases chances charts run on environments with little
   # resources, such as Minikube. If you do want to specify resources, uncomment the following
@@ -151,17 +175,29 @@ resources: {}
   #   cpu: 100m
   #   memory: 300Mi
 
+# The UI is a single-threaded Node process that blocks its event loop while
+# loading recipe YAML and fetching a Helm repo index. During those pauses it
+# cannot answer a probe even though it is healthy. With failureThreshold: 1 and
+# the implicit 1s timeout, a single pause was enough to SIGKILL the container or
+# drop it out of the Service - with one replica that logs out every user.
+# Measured on a production install before this was fixed: 2 readiness failures
+# in 3h43m, plus the pod being killed twice during startup because there was no
+# initialDelaySeconds. Give it time to start, and act only on sustained failure.
 livenessProbe:
   httpGet:
     path: /
     port: http
-  failureThreshold: 1
+  initialDelaySeconds: 15
+  timeoutSeconds: 5
+  failureThreshold: 3
   periodSeconds: 10
 readinessProbe:
   httpGet:
     path: /
     port: http
-  failureThreshold: 1
+  initialDelaySeconds: 5
+  timeoutSeconds: 5
+  failureThreshold: 3
   periodSeconds: 10
 
 autoscaling:
@@ -211,9 +247,27 @@ guiConfig:
   formAuthEnabled: "false"
   formAuthUser: ""
   formAuthPassword: ""
+  # Pipeline reports bucket holding the AI failure analysis shown on the status page
+  # (empty = off). The pod needs read access to it, e.g. through IRSA.
+  reportsS3Bucket: ""
+  reportsS3Region: "us-west-2"
   # MCP server (enabled by default, set to "false" to disable)
   mcpEnabled: "true"
   mcpJwtSecret: ""
+  # koa-session cookie signing key. Never set this to a public value.
+  #
+  # Both signing secrets (mcpJwtSecret, sessionSecret) are OPTIONAL and resolve
+  # in this order: *SecretRef (below) > the inline value > a key derived from
+  # sso.pem.private (stable across restarts, nothing to configure) > empty, in
+  # which case the server generates a random per-process key and every restart
+  # logs out web sessions and invalidates MCP OAuth clients and tokens.
+  sessionSecret: ""
+  # Preferred for production: source SESSION_SECRET / MCP_JWT_SECRET from an
+  # existing Kubernetes Secret instead of an inline value (keeps the secret out
+  # of rendered manifests / git). When .name is set it takes precedence over the
+  # inline value above. Example: { name: provisioner-ui-secrets, key: session-secret }
+  sessionSecretRef: {}
+  mcpJwtSecretRef: {}
 
 sso:
   # for all day's work

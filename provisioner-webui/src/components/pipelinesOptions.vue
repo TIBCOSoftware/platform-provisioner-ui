@@ -30,7 +30,7 @@
         </Step>
       </StepList>
       <StepPanels>
-        <StepPanel v-slot="{ activateCallback }" :value="group.index" v-for="(group, groupIndex) in pipelineGroups" :key="group.index">
+        <StepPanel :value="group.index" v-for="(group, groupIndex) in pipelineGroups" :key="group.index">
             <MarkdownView :content="group.description" v-if="group.description" />
             <fieldset :class="['pipeline-option', { 'indent-fieldset': isDependentField(opt) }]" v-for="(opt, optionIndex) in group.options" :key="opt.name" :data-reference="opt.reference">
               <div class="pipeline-option-title" :title="opt.reference" v-if="['multiselect', 'radio', 'textarea'].includes(opt.guiType)">
@@ -308,7 +308,7 @@ import Step from "primevue/step";
 import StepPanel from "primevue/steppanel";
 import Dialog from "primevue/dialog";
 import { ref, toRaw, onBeforeUnmount, watch, computed, nextTick } from "vue";
-import { debounce, fromEvent, of, Subject, Subscription, tap, timer } from "rxjs";
+import { debounce, fromEvent, groupBy, mergeMap, of, Subject, Subscription, tap, timer } from "rxjs";
 import MarkdownView from "@/components/MarkdownView.vue";
 import RunConfirmChanges from "@/components/RunConfirmChanges.vue";
 import ace from "ace-builds";
@@ -555,6 +555,7 @@ const onNaiveInputChange = (opt: PIPELINE_OPTION, value: string | number) => {
   nextTick(() => {
     checkboxDisableOtherFields(newOpt, true);
     checkboxEnableOtherFields(newOpt, true);
+    followOtherFields(newOpt);
   });
 };
 
@@ -577,6 +578,7 @@ const onInputChange = (opt: PIPELINE_OPTION) => {
   nextTick(() => {
     checkboxDisableOtherFields(newOpt, true);
     checkboxEnableOtherFields(newOpt, true);
+    followOtherFields(newOpt);
   });
 };
 
@@ -605,9 +607,8 @@ const onAutoCompleteDropdownClick = (opt: PIPELINE_OPTION) => {
 
   // Load saved config from local storage
   const savedConfig = localStorage.getItem(localStorageKey);
-  let helmChartVersionsLocalStorageData: GITHUB_INFO | null = null;
   if (savedConfig) {
-    helmChartVersionsLocalStorageData = JSON.parse(savedConfig);
+    const helmChartVersionsLocalStorageData: GITHUB_INFO | null = JSON.parse(savedConfig);
     const helmChartUrl = getChartUrl(helmChartVersionsLocalStorageData?.helmChartUrl);
     if (helmChartUrl) {
       dataSourceUrl += `&helmChartUrl=${encodeURIComponent(helmChartUrl)}`;
@@ -659,7 +660,8 @@ const isDependentField = (opt: PIPELINE_OPTION): boolean => {
 };
 
 const isFieldActive = (opt: PIPELINE_OPTION): boolean => {
-  switch (opt.type) {
+  // Case-insensitive like formatDataType() and getFieldInactiveValue(): a "Boolean" source counts.
+  switch ((opt.type ?? "").toLowerCase()) {
     case "number":
       return Number(opt.value) !== 0;
     case "string":
@@ -691,9 +693,57 @@ const getFieldInactiveValue = (type: string): any => {
   }
 };
 
+const isBooleanType = (type: string | undefined): boolean => (type ?? "").toLowerCase() === "boolean";
+
+const getStoreOptions = (): PIPELINE_OPTION[] => {
+  const options = store.originalOptionsContent;
+  return options && typeof options === "object" ? (Object.values(options) as PIPELINE_OPTION[]) : [];
+};
+
+// Current value of an option as the form holds it. The YAML lags the form by the per-field
+// debounce, so it is the last resort: a write still waiting in its debounce wins, then the value
+// the form shows (props.pipelineGroups, updated at once on input), then the YAML.
+const getCurrentValue = (opt: PIPELINE_OPTION, formOptions: Map<string, PIPELINE_OPTION>): unknown => {
+  if (Object.prototype.hasOwnProperty.call(store.pendingOptionValues, opt.reference)) {
+    return store.pendingOptionValues[opt.reference];
+  }
+  const formOption = formOptions.get(opt.reference);
+  if (formOption) {
+    return formOption.value;
+  }
+  return formatDataType(opt.type ?? "", _.get(store.yamlEditorContent, opt.reference, opt.value));
+};
+
+const getFormOptions = (): Map<string, PIPELINE_OPTION> => {
+  return new Map((props.pipelineGroups ?? []).flatMap((group) => group.options ?? []).map((o) => [o.reference, o]));
+};
+
+// True when an enableOtherFieldsWhenSet / disableOtherFieldsWhenSet controller currently holds
+// `reference` disabled, judged by the controllers' current form values.
+const isHeldDisabled = (reference: string): boolean => {
+  const formOptions = getFormOptions();
+  return getStoreOptions().some((o) => {
+    if (!o?.reference) {
+      return false;
+    }
+    const active = isFieldActive({ ...o, value: getCurrentValue(o, formOptions) });
+    return (!!o.enableOtherFieldsWhenSet?.includes(reference) && !active) || (!!o.disableOtherFieldsWhenSet?.includes(reference) && active);
+  });
+};
+
+// Value a boolean field gets from a followOtherFieldsWhenChanged source when a controller
+// re-enables it, or undefined when nothing follows into it (restore the recipe default then).
+const getFollowedValue = (target: PIPELINE_OPTION): boolean | undefined => {
+  if (!isBooleanType(target.type)) {
+    return undefined;
+  }
+  const source = getStoreOptions().find((o) => o?.followOtherFieldsWhenChanged?.includes(target.reference));
+  return source ? isFieldActive({ ...source, value: getCurrentValue(source, getFormOptions()) }) : undefined;
+};
+
 const toggleFields = (fields: string[] | undefined, disable: boolean, isEmitInputChange = false) => {
   if (fields && fields.length > 0) {
-    fields.forEach((field, i) => {
+    fields.forEach((field) => {
       document.querySelectorAll('[data-reference="' + field + '"]').forEach((fieldset) => {
         if (fieldset instanceof HTMLElement) {
           fieldset.classList.toggle("disabled-fieldset", disable);
@@ -706,16 +756,11 @@ const toggleFields = (fields: string[] | undefined, disable: boolean, isEmitInpu
         if (disable) {
           newValue = getFieldInactiveValue(otherOpt.type);
         } else {
-          newValue = formatDataType(otherOpt.type, _.get(store.originalRecipeContent, field));
+          newValue = getFollowedValue(otherOpt) ?? formatDataType(otherOpt.type, _.get(store.originalRecipeContent, field));
         }
         otherOpt.value = newValue;
-
-        setTimeout(
-          () => {
-            inputSubject.next(otherOpt);
-          },
-          300 * (i + 1)
-        );
+        // inputSubject debounces per field, so this write never cancels another field's.
+        inputSubject.next({ ...otherOpt });
       }
     });
   }
@@ -728,6 +773,22 @@ const checkboxDisableOtherFields = (opt: PIPELINE_OPTION, isEmitInputChange = fa
 const checkboxEnableOtherFields = (opt: PIPELINE_OPTION, isEmitInputChange = false) => {
   const isFiledActive = isFieldActive(opt);
   toggleFields(opt.enableOtherFieldsWhenSet, !isFiledActive, isEmitInputChange);
+};
+
+// followOtherFieldsWhenChanged: set each listed boolean field to this field's new active value.
+// Called only from user input handlers, never on load / step change / YAML edits. Non-boolean
+// targets, and targets a controller currently holds disabled, are left alone. The write is
+// emitted at once; a later manual edit of the target supersedes it in that field's debounce.
+const followOtherFields = (opt: PIPELINE_OPTION) => {
+  const value = isFieldActive(opt);
+  opt.followOtherFieldsWhenChanged?.forEach((field) => {
+    const otherOpt = _.find(store.originalOptionsContent, { reference: field }) as PIPELINE_OPTION | undefined;
+    if (!otherOpt || !isBooleanType(otherOpt.type) || isHeldDisabled(field)) {
+      return;
+    }
+    otherOpt.value = value;
+    inputSubject.next({ ...otherOpt });
+  });
 };
 const initCheckboxToggleOtherFields = (options: PIPELINE_OPTION[]) => {
   if (options && options.length > 0) {
@@ -750,14 +811,21 @@ const initInputChange = () => {
   if (inputSubscription) {
     return;
   }
+  // Debounce per field: one debounce over all fields would drop field X's pending value
+  // whenever field Y changed within 200 ms. Within one field the latest value still wins.
   inputSubscription = inputSubject
     .pipe(
-      tap(() => store.setIsEditingYaml(true)),
-      debounce((opt: PIPELINE_OPTION) => (opt.guiType === "autocomplete" ? of(opt) : timer(200)))
+      // Track every write until it lands (store.pendingOptionValues): isEditingYaml stays true
+      // meanwhile, and PipelineView keeps these fields' in-form values when the YAML changes.
+      tap((opt: PIPELINE_OPTION) => store.setOptionPending(opt.reference, opt.value)),
+      groupBy((opt: PIPELINE_OPTION) => opt.reference),
+      mergeMap((group) => group.pipe(debounce((opt: PIPELINE_OPTION) => (opt.guiType === "autocomplete" ? of(opt) : timer(200)))))
     )
     .subscribe((opt: PIPELINE_OPTION) => {
+      // Clear first: the write lands in the YAML synchronously, and from then on the YAML sync
+      // takes this field's value from the YAML again.
+      store.clearOptionPending(opt.reference);
       emitPipelineOptionFieldChange(opt);
-      store.setIsEditingYaml(false);
     });
 };
 
@@ -816,10 +884,18 @@ watch(
   }
 );
 
+// Subscribe right away (initInputChange is idempotent): inputSubject is a plain Subject, so a
+// write emitted before the first step change, e.g. when the form mounts with its groups already
+// loaded, would otherwise be lost.
+initInputChange();
+
 onBeforeUnmount(() => {
   unsubscribe();
   inputSubscription?.unsubscribe();
   inputSubscription = null;
+  // Unsubscribing cancels the pending writes; drop them so isEditingYaml does not stay true and
+  // leave Run / Copy disabled on the next page. A no-op when nothing of this form is pending.
+  store.clearPendingOptions();
 });
 </script>
 

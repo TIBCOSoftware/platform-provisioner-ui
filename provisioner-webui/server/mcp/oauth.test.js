@@ -13,21 +13,43 @@
  * limitations under the License.
  */
 
-import { describe, it, expect, vi } from 'vitest';
+// A stable MCP_JWT_SECRET makes the real createClientId/verifyClientId (used
+// below) deterministic across this file's imports. Capture the original so we can
+// restore it in afterAll and not leak the test secret into other suites when
+// vitest shares a worker process (mirrors jwt.regression.test.js).
+const ORIG_MCP_JWT_SECRET = process.env.MCP_JWT_SECRET;
+process.env.MCP_JWT_SECRET = 'test-secret';
+
+import { describe, it, expect, vi, afterAll } from 'vitest';
 import crypto from 'crypto';
 
+// Stub console.warn before importing in case secret.js warns at module-load time;
+// restore it in afterAll so an expected warning doesn't pollute CI logs.
+const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
 const oauth = await import('./oauth.js');
+const realJwt = await import('./jwt.js');
+
+afterAll(() => {
+  warnSpy.mockRestore();
+  if (ORIG_MCP_JWT_SECRET === undefined) delete process.env.MCP_JWT_SECRET;
+  else process.env.MCP_JWT_SECRET = ORIG_MCP_JWT_SECRET;
+});
 
 const mockGetAccountBySsoUser = vi.fn();
 oauth._deps.configMap = { getAccountBySsoUser: mockGetAccountBySsoUser };
 
 const mockCreateAccessToken = vi.fn(() => 'mock-access-token');
 const mockCreateRefreshToken = vi.fn(() => 'mock-refresh-token');
-const mockConsumeRefreshToken = vi.fn();
+const mockVerifyRefreshToken = vi.fn();
 oauth._deps.jwt = {
   createAccessToken: mockCreateAccessToken,
   createRefreshToken: mockCreateRefreshToken,
-  consumeRefreshToken: mockConsumeRefreshToken,
+  verifyRefreshToken: mockVerifyRefreshToken,
+  // Exercise the REAL stateless client_id sign/verify so register -> authorize is
+  // covered end-to-end (the core of the PCP-22798 change), not stubbed away.
+  createClientId: realJwt.createClientId,
+  verifyClientId: realJwt.verifyClientId,
 };
 
 describe('getProtectedResourceMetadata', () => {
@@ -53,7 +75,7 @@ describe('getAuthorizationServerMetadata', () => {
       grant_types_supported: ['authorization_code', 'refresh_token'],
       code_challenge_methods_supported: ['S256'],
       token_endpoint_auth_methods_supported: ['none'],
-      scopes_supported: ['mcp'],
+      scopes_supported: ['mcp', 'offline_access'],
     });
   });
 });
@@ -77,6 +99,31 @@ describe('registerClient', () => {
 
   it('should return error for empty redirect_uris', () => {
     const result = oauth.registerClient({ redirect_uris: [] });
+    expect(result).toHaveProperty('error', 'invalid_client_metadata');
+  });
+
+  it('should reject a non-string redirect_uri', () => {
+    const result = oauth.registerClient({ redirect_uris: ['https://ok/cb', 123] });
+    expect(result).toHaveProperty('error', 'invalid_client_metadata');
+  });
+
+  it('should reject too many redirect_uris', () => {
+    const many = Array.from({ length: 11 }, (_, i) => `https://example.com/cb${i}`);
+    const result = oauth.registerClient({ redirect_uris: many });
+    expect(result).toHaveProperty('error', 'invalid_client_metadata');
+  });
+
+  it('should reject an oversized redirect_uri', () => {
+    const huge = 'https://example.com/' + 'a'.repeat(3000);
+    const result = oauth.registerClient({ redirect_uris: [huge] });
+    expect(result).toHaveProperty('error', 'invalid_client_metadata');
+  });
+
+  it('should reject an oversized client_name', () => {
+    const result = oauth.registerClient({
+      redirect_uris: ['https://example.com/callback'],
+      client_name: 'x'.repeat(300),
+    });
     expect(result).toHaveProperty('error', 'invalid_client_metadata');
   });
 });
@@ -188,10 +235,11 @@ describe('exchangeToken', () => {
   });
 
   it('should return new tokens for valid refresh_token flow', () => {
-    mockConsumeRefreshToken.mockReturnValue({
+    mockVerifyRefreshToken.mockReturnValue({
       email: 'user@example.com',
       clientId: 'test-client',
     });
+    mockGetAccountBySsoUser.mockReturnValue([{ roles: [] }]);
     const result = oauth.exchangeToken({
       grant_type: 'refresh_token',
       refresh_token: 'valid-refresh-token',
@@ -200,5 +248,29 @@ describe('exchangeToken', () => {
     expect(result).toHaveProperty('token_type', 'bearer');
     expect(result).toHaveProperty('refresh_token', 'mock-refresh-token');
     expect(result).toHaveProperty('scope', 'mcp');
+  });
+
+  it('should return invalid_grant when the refresh token does not verify', () => {
+    mockVerifyRefreshToken.mockReturnValue(null);
+    const result = oauth.exchangeToken({
+      grant_type: 'refresh_token',
+      refresh_token: 'bad-or-expired',
+    });
+    expect(result).toHaveProperty('error', 'invalid_grant');
+  });
+
+  // Re-authorization on refresh: a still-valid refresh token from a user whose
+  // accounts have since been revoked must NOT mint a new access token.
+  it('should return access_denied when the refreshing user has no accounts', () => {
+    mockVerifyRefreshToken.mockReturnValue({
+      email: 'revoked@example.com',
+      clientId: 'test-client',
+    });
+    mockGetAccountBySsoUser.mockReturnValue([]);
+    const result = oauth.exchangeToken({
+      grant_type: 'refresh_token',
+      refresh_token: 'valid-but-revoked-user',
+    });
+    expect(result).toHaveProperty('error', 'access_denied');
   });
 });

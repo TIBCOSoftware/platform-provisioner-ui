@@ -25,10 +25,12 @@ const { swaggerUI, specRouter } = require('./swagger');
 const session = require('koa-session');
 const Router = require('koa-router');
 const _ = require('lodash');
+const { signingKeys } = require('./secret');
 
 const cookieKey = 'cic2-provisioner';
 
 const configMap = require('./configmap');
+const { getSafeCallbackUrl } = require('./utils');
 const isDev = process.env.NODE_ENV === 'development';
 const isOnPrem = process.env.ON_PREM_MODE === 'true';
 const isWatchCode = process.env.DEV_IS_WATCH_CODE === 'true';
@@ -43,6 +45,15 @@ let koaPassport = null;
 if (!isOnPrem) {
   koaPassport = require('./passport').passport;
 }
+
+// SAML ACS callback redirect handler. Sanitizes the callbackUrl stored in the
+// session before redirecting, so an attacker-supplied value can only ever point
+// to a same-origin path (TPSEC-117 open redirect). Exported for testing.
+const handleSamlAcsRedirect = (ctx) => {
+  const callbackUrl = getSafeCallbackUrl(ctx.session.callbackUrl);
+  delete ctx.session.callbackUrl;
+  ctx.redirect(callbackUrl);
+};
 
 const addRoutes = function (app) {
   // passport
@@ -61,8 +72,11 @@ const addRoutes = function (app) {
   let logoutCallback =  _.has(ssoConfig,'sso.logoutCallbackPath') && ssoConfig['sso']['logoutCallbackPath'] ?
     ssoConfig['sso']['logoutCallbackPath'] : '/auth/logout';
 
-  // sessions — key derived from build commit; all sessions invalidate on upgrade
-  app.keys = [process.env.GIT_COMMIT || 'dev'];
+  // sessions — cookie integrity relies on this Keygrip HMAC key. It MUST be a
+  // secret, unpredictable value: read SESSION_SECRET (from a Kubernetes Secret;
+  // comma-separated for rotation), else a random per-process key is generated.
+  // Never derive it from a publicly-disclosed value such as GIT_COMMIT.
+  app.keys = signingKeys('SESSION_SECRET');
   app.use(session({
     key: cookieKey,
     maxAge: timeoutInHours * 60 * 60 * 1000,
@@ -173,14 +187,7 @@ const addRoutes = function (app) {
   if (!isOnPrem) {
     authRouter.post(loginCallback,
       koaPassport.authenticate('saml'),
-      ctx => {
-        let callbackUrl = '/';
-        if (ctx.session.callbackUrl) {
-          callbackUrl = ctx.session.callbackUrl;
-          delete ctx.session.callbackUrl;
-        }
-        ctx.redirect(callbackUrl);
-      }
+      handleSamlAcsRedirect
     );
 
     authRouter.post(logoutCallback,
@@ -282,3 +289,5 @@ const addRoutes = function (app) {
 };
 
 module.exports = addRoutes;
+// Exported for unit/integration testing of the open-redirect fix (TPSEC-117).
+module.exports.handleSamlAcsRedirect = handleSamlAcsRedirect;

@@ -14,6 +14,7 @@
  */
 
 import { describe, it, expect, beforeEach } from 'vitest';
+import yaml from 'js-yaml';
 
 // Import the module — changeMetadata and isTemplateAccessible are now exported
 const k8s = await import('./k8s.js');
@@ -135,6 +136,71 @@ describe('changeMetadata', () => {
   it('should strip leading special characters from created-by', () => {
     k8s.changeMetadata(data, 'acc', 'deploy', null, { tenant: '---user' });
     expect(data.metadata.labels['created-by']).toBe('user');
+  });
+
+  // PCP-27736: the status page shows the instance and, once the run has ended, its tests.
+  const withGuiEnv = (guiEnv) => {
+    data.spec.params = [{ name: 'input', value: JSON.stringify({ meta: { guiEnv } }) }];
+    k8s.changeMetadata(data, 'acc', 'deploy', null, null);
+    return data.metadata.labels;
+  };
+
+  it('labels the instance and the selected test modes', () => {
+    const labels = withGuiEnv({ GUI_GCP_INSTANCE_NAME: 'ins-owen-mcp-181', GUI_TP_MCP_TEST_TOOLS_INSTALL: true, GUI_TP_MCP_TEST_AUTORUN: 'smoke', GUI_TP_MCP_TEST_AUTORUN_O11Y: 'smoke' });
+    expect(labels['instance']).toBe('ins-owen-mcp-181');
+    expect(labels['tests']).toBe('hub-smoke.o11y-smoke');
+  });
+
+  it('labels the AWS instance when there is no GCP one, sanitized', () => {
+    const labels = withGuiEnv({ GUI_AWS_INSTANCE_NAME: 'my aws/instance' });
+    expect(labels['instance']).toBe('my-aws-instance');
+    expect(labels['instance']).toMatch(LABEL_VALUE_RE);
+  });
+
+  it('labels the AWS instance when the GCP name is not a valid label value', () => {
+    expect(withGuiEnv({ GUI_GCP_INSTANCE_NAME: '---', GUI_AWS_INSTANCE_NAME: 'aws-b' })['instance']).toBe('aws-b');
+  });
+
+  it('sets neither label for a run without an instance or tests', () => {
+    const labels = withGuiEnv({ note: 'n', GUI_TP_MCP_TEST_TOOLS_INSTALL: false });
+    expect(labels).not.toHaveProperty('instance');
+    expect(labels).not.toHaveProperty('tests');
+  });
+});
+
+// Recipes read the caller only from meta.guiEnv.actorEmail (e.g. the GCE `owner`
+// label). Before this was stamped server-side, only the web UI front end set it,
+// so every MCP / REST run created an unowned instance.
+describe('stampActorEmail', () => {
+  it('stamps the authenticated email when the client sent none (MCP / REST)', () => {
+    const content = { meta: { guiEnv: { GUI_GCP_INSTANCE_NAME: 'ins-a' } } };
+    k8s.stampActorEmail(content, { email: 'alice@tibco.com' });
+    expect(content.meta.guiEnv.actorEmail).toBe('alice@tibco.com');
+    expect(content.meta.guiEnv.GUI_GCP_INSTANCE_NAME).toBe('ins-a');
+  });
+
+  it('overwrites a client-supplied actorEmail instead of trusting it', () => {
+    const content = { meta: { guiEnv: { actorEmail: 'bob@tibco.com' } } };
+    k8s.stampActorEmail(content, { email: 'alice@tibco.com' });
+    expect(content.meta.guiEnv.actorEmail).toBe('alice@tibco.com');
+  });
+
+  it('creates guiEnv when the recipe has meta but no guiEnv', () => {
+    const content = { meta: {} };
+    k8s.stampActorEmail(content, { email: 'alice@tibco.com' });
+    expect(content.meta.guiEnv).toEqual({ actorEmail: 'alice@tibco.com' });
+  });
+
+  it('leaves content untouched for a tenant token, which carries no user email', () => {
+    const content = { meta: { guiEnv: { actorEmail: 'svc@tibco.com' } } };
+    k8s.stampActorEmail(content, { tenant: 'automation' });
+    expect(content.meta.guiEnv.actorEmail).toBe('svc@tibco.com');
+  });
+
+  it('does not invent a meta block for a non-recipe payload', () => {
+    const content = { tasks: [] };
+    k8s.stampActorEmail(content, { email: 'alice@tibco.com' });
+    expect(content.meta).toBeUndefined();
   });
 });
 
@@ -375,5 +441,160 @@ describe('normalizeError (PCP-19676)', () => {
     expect(k8s.normalizeError(null)).toBe('Unknown error');
     expect(k8s.normalizeError(undefined)).toBe('Unknown error');
     expect(k8s.normalizeError({})).toBe('Unknown error');
+  });
+});
+
+// PCP-19160: the AI prompt travels inside the recipe as base64 (eval-safe).
+describe('buildPipelineParams (PCP-19160)', () => {
+  const recipeWith = (guiEnv) => ({ kind: 'generic-runner', meta: { guiEnv: { note: 'n', ...guiEnv } } });
+  const guiEnvOf = (params) => JSON.parse(params[0].value).meta.guiEnv;
+  const LEGACY_KEY = 'GUI_AI_ANALYSIS_PROMPT_B64'; // must never be created
+  const decode = (b64) => Buffer.from(b64, 'base64').toString('utf8');
+  const on = (prompt) => guiEnvOf(k8s.buildPipelineParams(recipeWith({ GUI_AI_ANALYSIS_ENABLE: true, GUI_AI_ANALYSIS_PROMPT: prompt })));
+
+  it('replaces the prompt in place and never creates a _B64 key', () => {
+    const env = on('hello');
+    expect(LEGACY_KEY in env).toBe(false);
+    expect(env.GUI_AI_ANALYSIS_PROMPT).toBe(Buffer.from('hello').toString('base64'));
+  });
+
+  it('sends only the input param', () => {
+    const params = k8s.buildPipelineParams(recipeWith({ GUI_AI_ANALYSIS_ENABLE: true, GUI_AI_ANALYSIS_PROMPT: 'p' }));
+    expect(params.map(p => p.name)).toEqual(['input']);
+  });
+
+  it.each([[true, true], ['true', true], ['TRUE', true], [false, false], ['false', false], [undefined, false]])(
+    'GUI_AI_ANALYSIS_ENABLE=%s -> boolean %s', (flag, expected) => {
+      const env = guiEnvOf(k8s.buildPipelineParams(recipeWith({ GUI_AI_ANALYSIS_ENABLE: flag, GUI_AI_ANALYSIS_PROMPT: 'p' })));
+      expect(env.GUI_AI_ANALYSIS_ENABLE).toBe(expected);
+      expect(LEGACY_KEY in env).toBe(false);
+      expect(env.GUI_AI_ANALYSIS_PROMPT).toBe(expected ? Buffer.from('p').toString('base64') : '');
+      expect(env.note).toBe('n');
+    });
+
+  it('round-trips hostile and non-ASCII prompts exactly', () => {
+    ['two words', `it's "q"`, '$(touch x)', 'a; rm -rf /', '`id`', 'line1\nline2\ttab', '中文 prompt é 🙂'].forEach(prompt => {
+      expect(decode(on(prompt).GUI_AI_ANALYSIS_PROMPT)).toBe(prompt);
+    });
+  });
+
+  it('produces an eval-safe base64 value', () => {
+    expect(on('a; $(touch x) "q" 中文 ???>>>').GUI_AI_ANALYSIS_PROMPT).toMatch(/^[A-Za-z0-9+/=]*$/);
+  });
+
+  it('caps the prompt at 2000 bytes of UTF-8 before encoding', () => {
+    // ASCII: 1 byte per char
+    expect(decode(on('x'.repeat(3000)).GUI_AI_ANALYSIS_PROMPT)).toBe('x'.repeat(2000));
+    // CJK: 3 bytes per char -> 666 chars = 1998 bytes, no partial character
+    const cjk = '中'.repeat(1000);
+    const cjkOut = decode(on(cjk).GUI_AI_ANALYSIS_PROMPT);
+    expect(cjkOut).toBe('中'.repeat(666));
+    expect(Buffer.byteLength(cjkOut, 'utf8')).toBe(1998);
+    // Emoji: 4 bytes (surrogate pair) at every offset near the boundary
+    [0, 1, 2, 3].forEach(pad => {
+      const text = 'a'.repeat(1996 + pad) + '🙂'.repeat(10);
+      const b64 = on(text).GUI_AI_ANALYSIS_PROMPT;
+      const out = decode(b64);
+      expect(out).not.toContain('\uFFFD');
+      expect(text.startsWith(out)).toBe(true);
+      expect(Buffer.byteLength(out, 'utf8')).toBeLessThanOrEqual(2000);
+      expect(b64.length).toBeLessThanOrEqual(2668);
+    });
+    // exactly at the cap is untouched
+    expect(decode(on('y'.repeat(2000)).GUI_AI_ANALYSIS_PROMPT)).toBe('y'.repeat(2000));
+    expect(on('x'.repeat(100000)).GUI_AI_ANALYSIS_PROMPT.length).toBeLessThanOrEqual(2668);
+  });
+
+  it('gives an empty prompt value for an empty or missing prompt', () => {
+    expect(on('').GUI_AI_ANALYSIS_PROMPT).toBe('');
+    expect(on(undefined).GUI_AI_ANALYSIS_PROMPT).toBe('');
+  });
+
+  it('disabled drops the prompt even when one is set', () => {
+    const env = guiEnvOf(k8s.buildPipelineParams(recipeWith({ GUI_AI_ANALYSIS_ENABLE: false, GUI_AI_ANALYSIS_PROMPT: 'secret' })));
+    expect(env.GUI_AI_ANALYSIS_PROMPT).toBe('');
+  });
+
+  it('passes a recipe without AI keys through untouched', () => {
+    const noKeys = recipeWith({});
+    const noEnv = { kind: 'generic-runner', meta: {} };
+    expect(k8s.buildPipelineParams(noKeys)).toEqual([{ name: 'input', value: JSON.stringify(noKeys, null, 4) }]);
+    expect(k8s.buildPipelineParams(noEnv)).toEqual([{ name: 'input', value: JSON.stringify(noEnv, null, 4) }]);
+  });
+
+  it('does not mutate the caller object', () => {
+    const content = recipeWith({ GUI_AI_ANALYSIS_ENABLE: 'TRUE', GUI_AI_ANALYSIS_PROMPT: 'p' });
+    const before = JSON.stringify(content);
+    k8s.buildPipelineParams(content);
+    expect(JSON.stringify(content)).toBe(before);
+  });
+});
+
+// PCP-19160: the prompt text (plain or base64) must not reach the server logs.
+describe('AI prompt log masking (PCP-19160)', () => {
+  const PROMPT = 'my private prompt';
+  const MARKER = `<redacted, ${PROMPT.length} chars>`;
+  const B64 = Buffer.from(PROMPT).toString('base64');
+  const B64_MARKER = `<redacted, ${B64.length} chars>`;
+  const recipe = () => ({ meta: { guiEnv: { note: 'n', GUI_AI_ANALYSIS_ENABLE: true, GUI_AI_ANALYSIS_PROMPT: PROMPT } } });
+
+  it('api.js request log: masks the prompt key (raw or base64), body unchanged', () => {
+    const body = { aws: { account: '1' }, content: recipe() };
+    expect(k8s.maskAiPromptInBody(body).content.meta.guiEnv.GUI_AI_ANALYSIS_PROMPT).toBe(MARKER);
+    body.content.meta.guiEnv.GUI_AI_ANALYSIS_PROMPT = B64;
+    const before = JSON.stringify(body);
+    const logged = k8s.maskAiPromptInBody(body);
+    expect(JSON.stringify(logged)).not.toContain(PROMPT);
+    expect(JSON.stringify(logged)).not.toContain(B64);
+    expect(logged.content.meta.guiEnv.GUI_AI_ANALYSIS_PROMPT).toBe(B64_MARKER);
+    expect(JSON.stringify(body)).toBe(before);
+  });
+
+  it('post() PipelineRun log: masks the encoded prompt inside the input param, data unchanged', () => {
+    const data = { metadata: { name: 'run' }, spec: { params: k8s.buildPipelineParams(recipe()) } };
+    expect(data.spec.params[0].value).toContain(B64);
+    const before = JSON.stringify(data);
+    const logged = k8s.maskAiPromptInResource(data);
+    expect(JSON.stringify(logged)).not.toContain(B64);
+    expect(JSON.stringify(logged)).not.toContain(PROMPT);
+    expect(JSON.parse(logged.spec.params[0].value).meta.guiEnv.GUI_AI_ANALYSIS_PROMPT).toBe(B64_MARKER);
+    expect(JSON.parse(logged.spec.params[0].value).meta.guiEnv.note).toBe('n');
+    expect(JSON.stringify(data)).toBe(before);
+  });
+
+  it('post() PipelineRun log: leaves an input param without a prompt alone', () => {
+    const data = { spec: { params: k8s.buildPipelineParams({ kind: 'x', meta: { guiEnv: { note: 'n' } } }) } };
+    expect(k8s.maskAiPromptInResource(data).spec.params).toEqual(data.spec.params);
+  });
+
+  it('post() savePayload ConfigMap log: recipe.yaml with a prompt is logged by size only, data unchanged', () => {
+    const data = { metadata: { name: 'cm' }, data: { 'recipe.yaml': yaml.dump(recipe()) } };
+    const before = JSON.stringify(data);
+    const logged = k8s.maskAiPromptInResource(data);
+    expect(JSON.stringify(logged)).not.toContain(PROMPT);
+    expect(logged.data['recipe.yaml']).toBe(`<redacted, ${data.data['recipe.yaml'].length} chars>`);
+    expect(JSON.stringify(data)).toBe(before);
+  });
+});
+
+describe('recipeOfRun (PCP-27520)', () => {
+  const run = (value) => ({ spec: { params: [{ name: 'awsAccount', value: 'a' }, { name: 'input', value }] } });
+
+  it('parses a JSON input recipe', () => {
+    const recipe = k8s.recipeOfRun(run('{"kind":"generic-runner","meta":{"guiEnv":{"GUI_GCP_INSTANCE_NAME":"ins-1"}}}'));
+    expect(recipe.meta.guiEnv.GUI_GCP_INSTANCE_NAME).toBe('ins-1');
+  });
+
+  it('parses a YAML input recipe', () => {
+    const recipe = k8s.recipeOfRun(run('kind: generic-runner\nmeta:\n  guiEnv:\n    GUI_GCP_INSTANCE_NAME: ins-2\n'));
+    expect(recipe.meta.guiEnv.GUI_GCP_INSTANCE_NAME).toBe('ins-2');
+  });
+
+  it('returns null for a missing, empty or unreadable input', () => {
+    expect(k8s.recipeOfRun({ spec: { params: [] } })).toBeNull();
+    expect(k8s.recipeOfRun(undefined)).toBeNull();
+    expect(k8s.recipeOfRun(run('  '))).toBeNull();
+    expect(k8s.recipeOfRun(run('just a string'))).toBeNull();
+    expect(k8s.recipeOfRun(run('key: [unclosed'))).toBeNull();
   });
 });

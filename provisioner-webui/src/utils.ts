@@ -21,6 +21,10 @@ import type { YAML_EDITOR_CONTENT } from "@/types/props";
 import { cloneDeep } from "lodash";
 import SHA256 from "sha256-es";
 
+// Longer than the server's own S3 deadline (server/reportsS3.js), so the server answers first.
+export const FAILURE_ANALYSIS_SUMMARY_TIMEOUT_MS = 15000;
+export const TEST_REPORTS_TIMEOUT_MS = 15000;
+
 let user: RES_USER;
 export default {
   loggedIn() {
@@ -79,6 +83,23 @@ export default {
   getTaskRunById(taskRunId: string, config?: AxiosRequestConfig) {
     return this.httpGet(`/cic2-ws/v1/taskruns/${taskRunId}`, config);
   },
+  getFailureAnalysis(pipelineRunId: string, summary = false, config?: AxiosRequestConfig) {
+    const url = `/cic2-ws/v1/pipelineruns/${encodeURIComponent(pipelineRunId)}/analysis`;
+    if (!summary) {
+      return this.httpGet(url, config);
+    }
+    // The status page loads several summaries at once: never leave one hanging on a
+    // slow S3 (PCP-27624), it would hold a browser connection the page polls through.
+    return this.httpGet(`${url}?summary=true`, { ...config, timeout: config?.timeout || FAILURE_ANALYSIS_SUMMARY_TIMEOUT_MS });
+  },
+  getTestReports(pipelineRunId: string, config?: AxiosRequestConfig) {
+    // S3-backed like the analysis summary: never leave it hanging on a slow S3 (PCP-27624).
+    const url = `/cic2-ws/v1/pipelineruns/${encodeURIComponent(pipelineRunId)}/test-reports`;
+    return this.httpGet(url, { ...config, timeout: config?.timeout || TEST_REPORTS_TIMEOUT_MS });
+  },
+  testReportBundleUrl(pipelineRunId: string, pkg: string, runId: string) {
+    return `/cic2-ws/v1/pipelineruns/${encodeURIComponent(pipelineRunId)}/test-report-bundles/${encodeURIComponent(pkg)}/${encodeURIComponent(runId)}`;
+  },
   openNewTab(url: string) {
     const link = document.createElement("a");
     link.href = url;
@@ -88,10 +109,10 @@ export default {
     document.body.removeChild(link);
   },
   deployPipeline(deployParams: PIPELINE_DEPLOY_PARAMS_AWS, content: YAML_EDITOR_CONTENT) {
-    const contentYAML = this.prepareContentYAML(cloneDeep(content));
+    // The server stamps meta.guiEnv.actorEmail from the authenticated session.
     const deployData = {
       aws: deployParams,
-      content: contentYAML
+      content
     } as PIPELINE_DEPLOY_PARAMS;
     const restUrl = this.buildPublicApiUrl(deployParams);
     const desc = "deploy pipeline";
@@ -103,15 +124,6 @@ export default {
         const message = error?.response?.data?.message || error?.response?.data || "";
         toast.error("Failed to " + desc + ". " + message);
       });
-  },
-  prepareContentYAML(contentYAML: YAML_EDITOR_CONTENT) {
-    if (Object.keys(contentYAML).length && contentYAML?.meta && user.email) {
-      contentYAML.meta.guiEnv = {
-        ...contentYAML.meta.guiEnv,
-        actorEmail: user.email
-      };
-    }
-    return contentYAML;
   }
 };
 
@@ -137,4 +149,38 @@ export function resetObjectAndAssign(target: any, content: any) {
 
 export function toHashKey(input: string, length = 16) {
   return SHA256.hash(input).substring(0, length);
+}
+
+/**
+ * Sanitize a post-login redirect target to prevent open-redirect attacks.
+ * Only same-origin, root-relative paths are honored; anything else (absolute
+ * URLs like "https://evil.com", protocol-relative URLs like "//evil.com",
+ * backslash variants, or control characters browsers strip from a URL) falls
+ * back to "/". Mirrors the server-side getSafeCallbackUrl in server/utils.js —
+ * the two runtimes (Vue client / Koa server) cannot share one module, so keep
+ * this logic in sync with it.
+ */
+export function getSafeCallbackUrl(rawUrl: unknown): string {
+  if (typeof rawUrl !== "string" || rawUrl.length === 0) {
+    return "/";
+  }
+  // Control chars (incl. TAB/CR/LF) are stripped by browsers before parsing,
+  // so "/<TAB>/evil.com" would collapse to "//evil.com" — reject them up front.
+  if (Array.from(rawUrl).some((c) => c.charCodeAt(0) <= 0x1f || c.charCodeAt(0) === 0x7f)) {
+    return "/";
+  }
+  // The RAW input must already be root-relative (a single leading "/"). Reject
+  // anything else up front — absolute URLs and even a leading backslash
+  // ("\evil.com") that would otherwise be coerced into a path.
+  if (rawUrl.charCodeAt(0) !== 0x2f) {
+    return "/";
+  }
+  // Normalize backslashes so "/\evil.com" can't become protocol-relative,
+  // then reject "//host".
+  const normalized = rawUrl.replace(/\\/g, "/");
+  if (normalized.charCodeAt(1) === 0x2f) {
+    return "/";
+  }
+  // Same-origin root-relative path (incl. host-looking "/evil.com") preserved.
+  return normalized;
 }

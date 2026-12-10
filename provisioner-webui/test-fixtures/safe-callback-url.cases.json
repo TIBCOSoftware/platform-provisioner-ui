@@ -1,0 +1,22 @@
+[
+  { "desc": "root-relative path is preserved", "input": "/pipelines", "expected": "/pipelines" },
+  { "desc": "path with query and hash is preserved", "input": "/a/b?x=1#h", "expected": "/a/b?x=1#h" },
+  { "desc": "host-looking single-slash path stays same-origin", "input": "/evil.com", "expected": "/evil.com" },
+  { "desc": "bare root", "input": "/", "expected": "/" },
+  { "desc": "empty string falls back to root", "input": "", "expected": "/" },
+  { "desc": "non-string falls back to root", "input": null, "expected": "/" },
+  { "desc": "absolute https is rejected", "input": "https://evil.com", "expected": "/" },
+  { "desc": "absolute http with path is rejected", "input": "http://evil.com/steal", "expected": "/" },
+  { "desc": "scheme-relative https:host is rejected", "input": "https:evil.com", "expected": "/" },
+  { "desc": "uppercase scheme is rejected", "input": "HTTPS://evil.com", "expected": "/" },
+  { "desc": "protocol-relative //host is rejected", "input": "//evil.com", "expected": "/" },
+  { "desc": "protocol-relative //host with path is rejected", "input": "//evil.com/path", "expected": "/" },
+  { "desc": "slash-backslash coerced to // is rejected", "input": "/\\evil.com", "expected": "/" },
+  { "desc": "slash-backslash-slash is rejected", "input": "/\\/evil.com", "expected": "/" },
+  { "desc": "leading backslash-slash is rejected", "input": "\\/evil.com", "expected": "/" },
+  { "desc": "leading backslash is rejected", "input": "\\evil.com", "expected": "/" },
+  { "desc": "embedded TAB control char is rejected", "input": "/\tfoo/bar", "expected": "/" },
+  { "desc": "embedded LF control char is rejected", "input": "/foo\nbar", "expected": "/" },
+  { "desc": "embedded CR control char is rejected", "input": "/foo\rbar", "expected": "/" },
+  { "desc": "mid-path backslash is normalized to forward slash", "input": "/a\\b", "expected": "/a/b" }
+]

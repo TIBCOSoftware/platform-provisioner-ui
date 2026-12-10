@@ -22,12 +22,15 @@ export default defineConfig({
     include: ['server/**/*.test.js'],
     exclude: ['node_modules/**'],
     root: fileURLToPath(new URL('./', import.meta.url)),
-    setupFiles: ['server/__tests__/setup.js'],
-    server: {
-      deps: {
-        // Inline server source files so vi.mock intercepts require() calls
-        inline: [/server\//]
-      }
-    }
+    setupFiles: ['server/__tests__/setup.js']
+    // NOTE: intentionally NO `server.deps.inline` for the CommonJS server
+    // sources. A previous attempt inlined them (`inline: [/server\//]`) so that
+    // `vi.mock()` could intercept a sibling `require()` — but that only worked on
+    // POSIX. On Windows the regex never matched the back-slash module id, the
+    // modules stayed external, and `vi.mock` silently no-op'd. With the default
+    // (externalized) behavior the CJS modules resolve through Node's native
+    // require cache on BOTH platforms, so a test can obtain the exact same
+    // instance a route file uses via `createRequire(...)` + `vi.spyOn(...)`.
+    // See server/routes/ws.test.js (TPSEC-107).
   }
 })

@@ -101,7 +101,7 @@ publicRouter.post('/oauth/token', async (ctx) => {
 const secureRouter = new Router();
 
 secureRouter.all('/mcp', mcpAuth, async (ctx) => {
-  await handleMcpRequest(ctx);
+  await handleMcpRequest(ctx, getBaseUrl(ctx));
 });
 
 module.exports = {

@@ -14,16 +14,27 @@
  */
 
 import js from '@eslint/js';
+import globals from 'globals';
 import vue from 'eslint-plugin-vue';
 import vueParser from 'vue-eslint-parser';
 import typescript from '@typescript-eslint/eslint-plugin';
 import tsParser from '@typescript-eslint/parser';
 import prettier from 'eslint-config-prettier';
-import { modernModuleResolution } from '@rushstack/eslint-patch/modern-module-resolution';
+import playwright from 'eslint-plugin-playwright';
 
-// Apply the patch for modern module resolution
-modernModuleResolution();
 export default [
+  {
+    // Build output, reports and caches are never linted.
+    ignores: ['dist/**', 'coverage/**', 'playwright-report/**', 'test-results/**'],
+  },
+  {
+    // Formatting is Prettier's job: turn off every rule that conflicts with it.
+    // This must come BEFORE the blocks below, otherwise it would also switch off
+    // the rules they enable on purpose (`curly`, `semi`, `object-curly-spacing`).
+    rules: {
+      ...prettier.rules,
+    },
+  },
   {
     files: ['server/**/*.js'],
     languageOptions: {
@@ -44,9 +55,16 @@ export default [
     files: ['src/**/*.{vue,js,jsx,cjs,mjs}'],
     languageOptions: {
       parser: vueParser,
+      parserOptions: {
+        // `<script lang="ts">` blocks are parsed by the TypeScript parser.
+        parser: tsParser,
+      },
       ecmaVersion: 'latest',
       sourceType: 'module',
       globals: {
+        ...globals.browser,
+        // Injected at build time by `define` in vite.config.ts.
+        __APP_VERSION__: 'readonly',
         __dirname: 'readonly',
         __filename: 'readonly',
         exports: 'readonly',
@@ -68,11 +86,11 @@ export default [
     },
     plugins: {
       vue: vue,
-      typescript: typescript,
+      '@typescript-eslint': typescript,
     },
     rules: {
-      // Incorporating the recommended rules from 'plugin:vue/vue3-essential'
-      ...vue.configs['vue3-essential'].rules,
+      // Incorporating the recommended rules from 'plugin:vue/essential' (Vue 3)
+      ...vue.configs['essential'].rules,
       // Incorporating the recommended ESLint rules
       ...js.configs.recommended.rules,
       ...typescript.configs['recommended'].rules,
@@ -87,11 +105,12 @@ export default [
       // Enforce semicolons at the end of statements
       "semi": ["error", "always"],
 
-      // Enforce consistent indentation (2 spaces)
-      "indent": ["error", 2, { "SwitchCase": 1 }],
+      // Indentation is left to Prettier: the core `indent` rule conflicts with it.
 
-      // Disallow unused variables
-      "no-unused-vars": ["error"],
+      // Disallow unused variables. The base rule misreads TypeScript signatures
+      // (e.g. parameter names in `defineEmits<{ (e: 'x', v: string): void }>()`),
+      // so the TypeScript-aware rule above does the job instead.
+      "no-unused-vars": "off",
 
       // Enforce strict equality (===) and inequality (!==)
       "eqeqeq": ["error", "always"],
@@ -117,7 +136,7 @@ export default [
       sourceType: 'module',
     },
     plugins: {
-      typescript: typescript,
+      '@typescript-eslint': typescript,
     },
     rules: {
       ...typescript.configs['recommended'].rules,
@@ -126,24 +145,17 @@ export default [
   },
   {
     files: ['e2e/**/*.{test,spec}.{js,ts,jsx,tsx}'],
+    languageOptions: {
+      parser: tsParser,
+    },
     plugins: {
-      playwright: require('eslint-plugin-playwright'),
+      playwright: playwright,
     },
     rules: {
-      ...require('eslint-plugin-playwright').configs.recommended.rules,
+      ...playwright.configs.recommended.rules,
     },
   },
   {
     ignores: ['**/*.d.ts']
-  },
-  {
-    settings: {
-      prettier: {
-        skipFormat: true,
-      },
-    },
-    rules: {
-      ...prettier.configs['skip-formatting'].rules,
-    },
   },
 ];

@@ -8,9 +8,17 @@ This document describes how `platform-provisioner-ui` is deployed to the cic2
 - **Staging**: merge to `main` → CI builds an immutable image tag (`master-<sha>`)
   and force-pushes the gitops `staging` branch as (master chart + that tag) →
   ArgoCD auto-syncs. No review.
-- **Production**: cut a version (`2.2.0`), re-tag the validated staging image,
-  promote via a **gated** change to the gitops `production` branch → ArgoCD
-  auto-syncs. (See [Production promotion — TODO](#production-promotion--todo); not built.)
+- **Production**: a controlled manual release — build the floating `:production`
+  (and `:latest`) image with `docker-image-ghcr-build-push.yml`, then **Restart**
+  `cic2-provisioner-webui` in the production ArgoCD. Not automated on purpose: who may
+  update production is to be tightened first (see
+  [Production promotion — TODO](#production-promotion--todo)).
+
+| Do this | How |
+|---|---|
+| Update staging | merge to `main` (automatic), or `make deploy-staging [DEPLOY_BRANCH=<branch>]` → `auto-deploy-staging.yml` |
+| Roll staging back | `make rollback-staging RELEASE_TAG=master-<sha>` → `rollback-staging.yml` |
+| Update production | manual: `docker-image-ghcr-build-push.yml` with `tagName=production,latest`, then ArgoCD Restart (see the `deploy-argocd` skill) |
 
 ## How the environments are wired (3 repos)
 
@@ -25,9 +33,10 @@ cicinfra-integration  setup/recipes/{staging,production}/4.provisioner-webgui-*.
    ▼
 cicinfra-cic2-provisioner-webui (gitops repo)   ← ArgoCD continuously watches this
    │  charts/cic2-provisioner-webui
-   │  branches: master = chart source of truth (LOCKED, see below)
-   │            staging = staging deploy branch (CI force-pushes: master + image tag)
-   │            production = production deploy branch
+   │  branch master  = chart source of truth (LOCKED, see below)
+   │  branch staging = staging deploy branch (CI force-pushes: master + image tag)
+   │  TAG production = approved production chart, moved by the gitops repo's
+   │                   promote-production-tag.yml (there is NO production branch)
    ▼
 ArgoCD provisioner-master-webui (staging) / provisioner-production-webui (prod) → cluster
 ```
@@ -61,8 +70,9 @@ Two flags were added to the `provisioner-webui` chart (`cicinfra-integration`):
   Staging sets it to `staging`.
 
 The **staging recipe** sets both (`gitopsManagedTag: true`, `gitopsBranch: staging`).
-**Production and all other envs are unaffected** (defaults preserve `release =
-branchName` on the `branchName` branch).
+**Production and all other envs are unaffected**: they keep the defaults, so the
+production Application pins `release: "production"` (the floating image tag) and
+`targetRevision: production`, which resolves to the gitops **tag** `production`.
 
 ## Staging — automatic (no review)
 
@@ -118,46 +128,34 @@ After 1–4, every merge to `main` auto-deploys to staging.
 
 ## Production promotion — TODO
 
-> Status: **designed, not implemented.** Scope chosen: staging first; build this next.
+> Status: **not automated, on purpose.** Production stays a controlled manual release
+> until who may update it is tightened (owner decision, PCP-28978).
 
-Goal: promote a **validated staging image** to production as an immutable, semver
-tag (e.g. `2.2.0`), **gated** by review (production is not auto-deployed).
+How production is updated today:
 
-Planned flow:
+1. Build the floating tags with **Build and push docker image to GHCR**
+   (`docker-image-ghcr-build-push.yml`, `tagName=production,latest`, branch `main`,
+   `dockerfileName=Dockerfile`).
+2. **Restart** `cic2-provisioner-webui` in the production ArgoCD
+   (`provisioner-argocd.cic2.tibcocloud.com`) so the pods pull the new `:production`.
 
-1. Decide a `master-<sha>` on staging is good.
-2. Tag the source: `git tag 2.2.0 <commit> && git push --tags` (provenance), or run a
-   release `workflow_dispatch` with version + source sha.
-3. **Release workflow** (TODO): re-tag the *same* image (no rebuild) —
-   `docker buildx imagetools create -t <repo>:2.2.0 <repo>:master-<sha>` — so prod
-   runs bit-identical to what staging validated.
-4. Promote: set `release: "2.2.0"` on the gitops `production` branch.
-5. ArgoCD `provisioner-production-webui` auto-syncs → prod runs `2.2.0`.
+The production Application pins `release: "production"` inline and watches the gitops
+**tag** `production` (moved by the gitops repo's `promote-production-tag.yml` for chart
+changes). There is no gitops `production` branch.
 
-One-time prod prerequisites (mirror of staging, but gated):
+A future gated promotion (re-tag the exact `master-<sha>` staging runs, by digest, no
+rebuild) must first settle the permission model. A design reviewed in PCP-28978 found
+that a workflow-side gate alone is not enough:
 
-- [ ] `cicinfra-integration` production recipe `4.provisioner-webgui-production.yaml`:
-      add `gitopsManagedTag: true` (keep `branchName: production`; no `gitopsBranch`
-      override needed — production keeps watching the `production` branch).
-- [ ] gitops `production` branch `values.yaml`: set `release: "production"` first
-      (behavior-preserving), then promotions bump it to the semver.
-- [ ] Re-run the production recipe once (helm-install pipeline).
-
-The production GATE (important): the ruleset only locks `~DEFAULT_BRANCH` (`master`),
-so the `production` branch is currently **not** ruleset-protected. To gate prod, do
-**one** of:
-- [ ] add a ruleset/branch protection on `production` (require PR + reviews), and
-      promote via PR; or
-- [ ] gate the promote workflow behind a GitHub **Environment** `production` with
-      required reviewers (the job pushes only after approval).
-
-Implementation tasks (TODO):
-
-- [ ] `.github/workflows/release-promote-production.yml`: re-tag image + update the
-      `production` branch behind the chosen gate.
-- [ ] Decide tag style: `2.2.0` (matches existing registry tags) vs `v2.2.0`.
-- [ ] Production rollback (same as staging, but on the `production` branch).
-- [ ] Optionally retire/alias the floating `:production` tag once semver is in place.
+- `GITOPS_PUSH_TOKEN` is a repo secret that any workflow on any branch can read, and it
+  can push every gitops branch except `master`; a production deploy branch would need
+  a gitops ruleset that only a separate production identity (GitHub App or deploy
+  key, kept as a `production` Environment secret) can bypass.
+- Any workflow with `packages: write` can write any GHCR tag, including `:production`;
+  restricting who can publish production images belongs with that permission work.
+- The `production` Environment must exist with required reviewers and deployments
+  limited to `main` before any job references it (GitHub otherwise auto-creates it
+  without protection).
 
 Out of scope (heavier, only if needed later): per-PR ephemeral preview environments
 (dynamic ArgoCD ApplicationSet per PR) instead of a single shared staging.

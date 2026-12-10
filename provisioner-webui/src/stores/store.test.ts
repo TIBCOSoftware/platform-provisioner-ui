@@ -120,4 +120,53 @@ describe("useMainStore", () => {
     store.setUploadedFileName("meta.guiEnv.GUI_FILE", "new.zip");
     expect(store.uploadedFileNames["meta.guiEnv.GUI_FILE"]).toBe("new.zip");
   });
+
+  it("keeps isEditingYaml true until every pending option write is cleared", () => {
+    store.setOptionPending("meta.guiEnv.GUI_A", true);
+    store.setOptionPending("meta.guiEnv.GUI_B", "x");
+    store.setOptionPending("meta.guiEnv.GUI_B", "xy");
+    expect(store.pendingOptionValues).toEqual({ "meta.guiEnv.GUI_A": true, "meta.guiEnv.GUI_B": "xy" });
+    expect(store.isEditingYaml).toBe(true);
+
+    store.clearOptionPending("meta.guiEnv.GUI_A");
+    expect(store.isEditingYaml).toBe(true);
+    store.clearOptionPending("meta.guiEnv.GUI_B");
+    expect(store.pendingOptionValues).toEqual({});
+    expect(store.isEditingYaml).toBe(false);
+  });
+
+  it("clearPendingOptions drops every pending write and resets isEditingYaml", () => {
+    store.setOptionPending("meta.guiEnv.GUI_A", true);
+    store.clearPendingOptions();
+    expect(store.pendingOptionValues).toEqual({});
+    expect(store.isEditingYaml).toBe(false);
+  });
+
+  it("clearPendingOptions leaves isEditingYaml alone when nothing is pending", () => {
+    store.setIsEditingYaml(true);
+    store.clearPendingOptions();
+    expect(store.isEditingYaml).toBe(true);
+  });
+
+  // isEditingYaml disables Run / Copy: neither writer may clear it while the other still has an edit on its way.
+  it("keeps isEditingYaml true when the YAML editor settles while a form write is pending", () => {
+    store.setIsEditingYaml(true); // YAML editor debounce running
+    store.setOptionPending("meta.guiEnv.GUI_A", true); // the user changes a form field
+    store.setIsEditingYaml(false); // the YAML editor's debounce fires
+    expect(store.isEditingYaml).toBe(true);
+    store.clearOptionPending("meta.guiEnv.GUI_A");
+    expect(store.isEditingYaml).toBe(false);
+  });
+
+  it("keeps isEditingYaml true when the last form write lands while the YAML editor is still debouncing", () => {
+    store.setOptionPending("meta.guiEnv.GUI_A", true);
+    store.setIsEditingYaml(true);
+    store.clearOptionPending("meta.guiEnv.GUI_A");
+    expect(store.isEditingYaml).toBe(true);
+    store.setOptionPending("meta.guiEnv.GUI_B", 1);
+    store.clearPendingOptions();
+    expect(store.isEditingYaml).toBe(true);
+    store.setIsEditingYaml(false);
+    expect(store.isEditingYaml).toBe(false);
+  });
 });

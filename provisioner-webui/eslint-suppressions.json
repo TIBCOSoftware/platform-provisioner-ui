@@ -1,0 +1,114 @@
+{
+  "e2e/failure-analysis.spec.ts": {
+    "playwright/prefer-web-first-assertions": {
+      "count": 1
+    }
+  },
+  "src/App.vue": {
+    "@typescript-eslint/no-explicit-any": {
+      "count": 2
+    }
+  },
+  "src/changeTracker.ts": {
+    "@typescript-eslint/no-explicit-any": {
+      "count": 3
+    }
+  },
+  "src/components/FailureAnalysisDialog.vue": {
+    "@typescript-eslint/no-explicit-any": {
+      "count": 1
+    },
+    "curly": {
+      "count": 7
+    }
+  },
+  "src/components/MarkdownView.vue": {
+    "curly": {
+      "count": 1
+    }
+  },
+  "src/components/RunConfirmChanges.vue": {
+    "curly": {
+      "count": 3
+    }
+  },
+  "src/components/pipelinesOptions.test.ts": {
+    "@typescript-eslint/no-explicit-any": {
+      "count": 9
+    }
+  },
+  "src/components/pipelinesOptions.vue": {
+    "@typescript-eslint/no-explicit-any": {
+      "count": 2
+    },
+    "curly": {
+      "count": 2
+    }
+  },
+  "src/components/yamlEditor/yamlEditor.vue": {
+    "@typescript-eslint/no-explicit-any": {
+      "count": 1
+    }
+  },
+  "src/pipelineStatus.ts": {
+    "@typescript-eslint/no-explicit-any": {
+      "count": 2
+    }
+  },
+  "src/stores/store.test.ts": {
+    "@typescript-eslint/no-explicit-any": {
+      "count": 5
+    }
+  },
+  "src/stores/store.ts": {
+    "@typescript-eslint/no-explicit-any": {
+      "count": 3
+    }
+  },
+  "src/utils.test.ts": {
+    "@typescript-eslint/no-explicit-any": {
+      "count": 3
+    }
+  },
+  "src/utils.ts": {
+    "@typescript-eslint/no-explicit-any": {
+      "count": 5
+    }
+  },
+  "src/views/LoginView.test.ts": {
+    "@typescript-eslint/no-explicit-any": {
+      "count": 7
+    }
+  },
+  "src/views/LoginView.vue": {
+    "@typescript-eslint/no-explicit-any": {
+      "count": 1
+    }
+  },
+  "src/views/PipelineView.vue": {
+    "curly": {
+      "count": 1
+    }
+  },
+  "src/views/TaskStatusView.test.ts": {
+    "@typescript-eslint/no-explicit-any": {
+      "count": 14
+    }
+  },
+  "src/views/TaskStatusView.vue": {
+    "@typescript-eslint/no-explicit-any": {
+      "count": 3
+    },
+    "curly": {
+      "count": 12
+    }
+  },
+  "src/views/WelcomeView.vue": {
+    "@typescript-eslint/no-explicit-any": {
+      "count": 3
+    },
+    "curly": {
+      "count": 3
+    }
+  }
+}

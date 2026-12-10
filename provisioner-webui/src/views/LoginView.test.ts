@@ -14,7 +14,8 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { mount } from "@vue/test-utils";
+import { mount, flushPromises } from "@vue/test-utils";
+import { useRoute } from "vue-router";
 import LoginView from "./LoginView.vue";
 
 const mockPush = vi.fn();
@@ -24,13 +25,18 @@ vi.mock("vue-router", () => ({
   useRouter: vi.fn(() => ({ push: mockPush }))
 }));
 
-vi.mock("../utils", () => ({
-  default: {
-    loggedIn: vi.fn().mockRejectedValue(new Error("not logged in")),
-    httpGet: vi.fn().mockResolvedValue({ formAuthEnabled: false, samlEnabled: true }),
-    httpPost: vi.fn()
-  }
-}));
+// Keep the real getSafeCallbackUrl so the sanitized-redirect wiring is exercised.
+vi.mock("../utils", async (importActual) => {
+  const actual = await importActual<typeof import("../utils")>();
+  return {
+    default: {
+      loggedIn: vi.fn().mockRejectedValue(new Error("not logged in")),
+      httpGet: vi.fn().mockResolvedValue({ formAuthEnabled: false, samlEnabled: true }),
+      httpPost: vi.fn()
+    },
+    getSafeCallbackUrl: actual.getSafeCallbackUrl
+  };
+});
 
 describe("LoginView", () => {
   beforeEach(() => {
@@ -110,5 +116,45 @@ describe("LoginView", () => {
     await vi.dynamicImportSettled();
 
     expect(mockPush).toHaveBeenCalledWith({ path: "/" });
+  });
+
+  // Regression: TPSEC-117 client-side open redirect via callbackUrl.
+  it("sanitizes a malicious callbackUrl before redirecting after form login", async () => {
+    const utils = await import("../utils");
+    vi.mocked(useRoute).mockReturnValue({ query: { callbackUrl: "https://evil.com" } } as any);
+    vi.mocked(utils.default.httpGet).mockResolvedValueOnce({ formAuthEnabled: true, samlEnabled: false } as any);
+    vi.mocked(utils.default.httpPost).mockResolvedValueOnce({} as any);
+
+    // Capture the redirect target (jsdom would otherwise attempt navigation).
+    // Preserve the full property descriptor so the swap doesn't leak into later tests.
+    const originalDescriptor = Object.getOwnPropertyDescriptor(window, "location");
+    const locationStub = { href: "" } as any;
+    Object.defineProperty(window, "location", { configurable: true, writable: true, value: locationStub });
+
+    try {
+      const wrapper = mount(LoginView, {
+        global: {
+          stubs: {
+            Button: { template: "<button><slot /></button>", props: ["as", "href", "severity", "size", "loading", "type"] },
+            InputText: true,
+            Password: true
+          }
+        }
+      });
+      await flushPromises(); // onMounted: config loaded -> form login shown
+
+      await wrapper.find("form.local-login-form").trigger("submit.prevent");
+      await flushPromises();
+
+      expect(utils.default.httpPost).toHaveBeenCalledWith("/auth/local-login", expect.anything());
+      // Attacker-controlled absolute URL must be neutralized to a same-origin "/".
+      expect(locationStub.href).toBe("/");
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(window, "location", originalDescriptor);
+      } else {
+        delete (window as any).location;
+      }
+    }
   });
 });

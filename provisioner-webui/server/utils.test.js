@@ -15,6 +15,10 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import crypto from 'crypto';
+// Shared parity fixture — the SAME cases drive the client suite (src/utils.test.ts).
+// If the client and server getSafeCallbackUrl copies ever diverge, one side's
+// parity test fails in CI (TPSEC-117 drift guard).
+import safeCallbackCases from '../test-fixtures/safe-callback-url.cases.json';
 
 vi.mock('axios');
 
@@ -159,6 +163,162 @@ describe('simpleHelmChartUrlToFileName', () => {
     const url = 'https://github.com/owner/repo/blob/main/file.yaml';
     const result = utils.simpleHelmChartUrlToFileName(url, '-');
     expect(result).toBe('owner-repo-main-file.yaml');
+  });
+});
+
+describe('getSafeCallbackUrl', () => {
+  it('should keep a same-origin root-relative path', () => {
+    expect(utils.getSafeCallbackUrl('/pipelines')).toBe('/pipelines');
+  });
+
+  it('should preserve query string and hash on a relative path', () => {
+    expect(utils.getSafeCallbackUrl('/a/b?x=1#h')).toBe('/a/b?x=1#h');
+  });
+
+  it('should NOT over-block a legitimate host-looking same-origin path', () => {
+    // "/evil.com" is a same-origin absolute path, not a protocol-relative URL.
+    expect(utils.getSafeCallbackUrl('/evil.com')).toBe('/evil.com');
+    expect(utils.getSafeCallbackUrl('/')).toBe('/');
+  });
+
+  // Regression: TPSEC-117 post-login open redirect via callbackUrl
+  it('should reject an absolute URL', () => {
+    expect(utils.getSafeCallbackUrl('https://evil.com')).toBe('/');
+    expect(utils.getSafeCallbackUrl('http://evil.com/path')).toBe('/');
+    // scheme without slashes, and a case variant
+    expect(utils.getSafeCallbackUrl('https:evil.com')).toBe('/');
+    expect(utils.getSafeCallbackUrl('HTTPS://evil.com')).toBe('/');
+  });
+
+  it('should reject a protocol-relative URL', () => {
+    expect(utils.getSafeCallbackUrl('//evil.com')).toBe('/');
+    expect(utils.getSafeCallbackUrl('//evil.com/path')).toBe('/');
+  });
+
+  it('should reject backslash variants that browsers normalize', () => {
+    expect(utils.getSafeCallbackUrl('/\\evil.com')).toBe('/');
+    expect(utils.getSafeCallbackUrl('/\\/evil.com')).toBe('/');
+    expect(utils.getSafeCallbackUrl('\\/evil.com')).toBe('/');
+    // leading backslash must be rejected, not coerced into "/evil.com"
+    expect(utils.getSafeCallbackUrl('\\evil.com')).toBe('/');
+  });
+
+  it('should reject control chars (tab/newline/CR) that browsers strip from URLs', () => {
+    // e.g. "/<TAB>/evil.com" collapses to "//evil.com" once the browser strips
+    // the tab — the helper must reject it regardless of the redirect sink.
+    expect(utils.getSafeCallbackUrl('/\t/evil.com')).toBe('/');
+    expect(utils.getSafeCallbackUrl('/\n/evil.com')).toBe('/');
+    expect(utils.getSafeCallbackUrl('/\r/evil.com')).toBe('/');
+    expect(utils.getSafeCallbackUrl('/\t\\/evil.com')).toBe('/');
+    expect(utils.getSafeCallbackUrl('\t//evil.com')).toBe('/');
+  });
+
+  it('should fall back to "/" for empty, null, undefined or non-string input', () => {
+    expect(utils.getSafeCallbackUrl('')).toBe('/');
+    expect(utils.getSafeCallbackUrl(null)).toBe('/');
+    expect(utils.getSafeCallbackUrl(undefined)).toBe('/');
+    expect(utils.getSafeCallbackUrl(42)).toBe('/');
+    expect(utils.getSafeCallbackUrl({})).toBe('/');
+  });
+
+  it('should reject a relative path not starting with "/"', () => {
+    expect(utils.getSafeCallbackUrl('evil.com')).toBe('/');
+    expect(utils.getSafeCallbackUrl('../secret')).toBe('/');
+  });
+});
+
+// TPSEC-117 drift guard: the server sanitizer must produce the SAME result as
+// the client copy (src/utils.ts) for every shared fixture case.
+describe('getSafeCallbackUrl parity (shared fixture)', () => {
+  for (const c of safeCallbackCases) {
+    it(c.desc, () => {
+      expect(utils.getSafeCallbackUrl(c.input)).toBe(c.expected);
+    });
+  }
+});
+
+describe('isAllowedHelmChartUrl (SSRF guard, TPSEC-87/f020)', () => {
+  it('should allow a github.com blob URL', () => {
+    expect(utils.isAllowedHelmChartUrl(
+      'https://github.com/TIBCOSoftware/tp-helm-charts/blob/gh-pages/index.yaml'
+    )).toBe(true);
+  });
+
+  it('should allow a raw.githubusercontent.com URL', () => {
+    expect(utils.isAllowedHelmChartUrl(
+      'https://raw.githubusercontent.com/tibco/tp-helm-charts/gh-pages/index.yaml'
+    )).toBe(true);
+  });
+
+  it('should be case-insensitive on the host', () => {
+    expect(utils.isAllowedHelmChartUrl('https://GitHub.com/owner/repo/blob/main/index.yaml')).toBe(true);
+  });
+
+  it('should reject non-https schemes', () => {
+    expect(utils.isAllowedHelmChartUrl('http://github.com/owner/repo/blob/main/index.yaml')).toBe(false);
+  });
+
+  it('should reject the cloud metadata endpoint', () => {
+    expect(utils.isAllowedHelmChartUrl('http://169.254.169.254/latest/meta-data/')).toBe(false);
+    expect(utils.isAllowedHelmChartUrl('https://169.254.169.254/latest/meta-data/')).toBe(false);
+  });
+
+  it('should reject internal cluster hosts', () => {
+    expect(utils.isAllowedHelmChartUrl('http://kubernetes.default.svc/api')).toBe(false);
+    expect(utils.isAllowedHelmChartUrl('http://localhost:8080/')).toBe(false);
+  });
+
+  it('should reject file:// URLs', () => {
+    expect(utils.isAllowedHelmChartUrl('file:///etc/passwd')).toBe(false);
+  });
+
+  it('should reject other hosts even over https', () => {
+    expect(utils.isAllowedHelmChartUrl('https://attacker.example.com/index.yaml')).toBe(false);
+  });
+
+  it('should reject look-alike / subdomain hosts', () => {
+    expect(utils.isAllowedHelmChartUrl('https://github.com.attacker.example.com/index.yaml')).toBe(false);
+    expect(utils.isAllowedHelmChartUrl('https://raw.githubusercontent.com.evil.tld/index.yaml')).toBe(false);
+  });
+
+  it('should reject userinfo host-confusion (user@internal)', () => {
+    // new URL(...).hostname resolves to the real host after '@'
+    expect(utils.isAllowedHelmChartUrl('https://github.com@attacker.example.com/index.yaml')).toBe(false);
+  });
+
+  it('should allow the explicit default https port 443', () => {
+    expect(utils.isAllowedHelmChartUrl('https://github.com:443/owner/repo/blob/main/index.yaml')).toBe(true);
+  });
+
+  it('should reject non-default ports', () => {
+    expect(utils.isAllowedHelmChartUrl('https://github.com:8080/owner/repo/blob/main/index.yaml')).toBe(false);
+    expect(utils.isAllowedHelmChartUrl('https://raw.githubusercontent.com:22/x/y/z')).toBe(false);
+  });
+
+  it('should reject malformed URLs', () => {
+    expect(utils.isAllowedHelmChartUrl('not a url')).toBe(false);
+    expect(utils.isAllowedHelmChartUrl('github.com/owner/repo')).toBe(false);
+  });
+
+  it('should reject empty / non-string input', () => {
+    expect(utils.isAllowedHelmChartUrl('')).toBe(false);
+    expect(utils.isAllowedHelmChartUrl(null)).toBe(false);
+    expect(utils.isAllowedHelmChartUrl(undefined)).toBe(false);
+    expect(utils.isAllowedHelmChartUrl(42)).toBe(false);
+  });
+});
+
+describe('fetchHelmChartFile defense-in-depth (TPSEC-87/f020)', () => {
+  it('should reject the cloud metadata endpoint before making any request', async () => {
+    await expect(
+      utils.fetchHelmChartFile('http://169.254.169.254/latest/meta-data/')
+    ).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  it('should reject a non-github https host before making any request', async () => {
+    await expect(
+      utils.fetchHelmChartFile('https://attacker.example.com/index.yaml')
+    ).rejects.toThrow(/disallowed/i);
   });
 });
 
