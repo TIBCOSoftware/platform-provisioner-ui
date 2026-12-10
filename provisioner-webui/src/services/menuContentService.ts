@@ -18,7 +18,6 @@ import _ from "lodash";
 import type { AxiosResponse } from "axios";
 import type { RES_MENU_CONFIG_ITEM, RES_MENU_CONTENT, RES_PAGE_CONTENT } from "@/types/response";
 
-let pageContent = new Map();
 let menuContentCache: RES_MENU_CONTENT | null = null;
 let menuContentPromise: Promise<RES_MENU_CONTENT> | null = null;
 

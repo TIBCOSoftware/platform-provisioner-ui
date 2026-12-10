@@ -75,6 +75,25 @@ See [Configuration Reference](https://cli.vuejs.org/config/).
    ```
 2. open http://127.0.0.1:81/ in Chrome browser
 
+## CI checks (run on every PR to `main`)
+The `provisioner-webui CI` workflow (`.github/workflows/provisioner-webui-ci.yml`) runs these
+commands in `provisioner-webui/` on Node 22. Run them locally before you push:
+```shell
+npm ci
+npm run lint               # ESLint (eslint.config.ts); fails on any error, warnings are allowed
+npm run type-check         # vue-tsc
+npm run test:unit:ui       # vitest run (src/**/*.test.ts)
+npm run test:unit:server   # vitest run --config vitest.server.config.ts (server/**/*.test.js)
+npm run build-only         # vite build
+```
+e2e (`npm run test:e2e`) is not part of CI; it needs a live Tekton cluster.
+
+Existing lint violations are baselined in `eslint-suppressions.json` (ESLint bulk suppressions):
+they do not fail lint, but any NEW violation does. When you fix a baselined violation, lint fails
+with "There are suppressions left that do not occur anymore" until you run
+`npx eslint . --prune-suppressions` and commit the updated file, so the baseline only shrinks. `npm run lint:fix` applies the
+auto-fixable rules.
+
 ## Questions:
 ### How to create a pipeline for Status page?
 

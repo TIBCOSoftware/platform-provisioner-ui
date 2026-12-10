@@ -28,6 +28,7 @@ const _ = require('lodash');
 const utils = require('../utils');
 const k8s = require('../k8s');
 const { handleError } = require('../utils');
+const { filterLogByRegex } = require('../regexFilter');
 
 const router = new Router({
   prefix: '/cic2/public/v1'
@@ -250,7 +251,7 @@ async function callK8sApi(ctx, next, k8sApi, apiParams) {
     };
   }
 
-  console.log(`[api] The method is: ${k8sApi.name}. The payload is: ${JSON.stringify(body)}`);
+  console.log(`[api] The method is: ${k8sApi.name}. The payload is: ${JSON.stringify(k8s.maskAiPromptInBody(body))}`);
 
   return await k8sApi(body, apiParams, tenantAccounts);
 }
@@ -750,11 +751,14 @@ router.get('/load/:awsAccount/:awsRegion/:deployType', async (ctx, next) => {
  *       - in: query
  *         name: filterRegex
  *         schema: { type: string }
- *         description: URL-encoded regex to filter log lines
+ *         description: URL-encoded regex to filter log lines. Evaluated with a hard timeout (ReDoS-safe); very large logs (tens of MB) are filtered on their tail only.
  *     responses:
  *       200: { description: Log output as plain text, content: { text/plain: { schema: { type: string } } } }
- *       400: { description: Invalid filterRegex }
+ *       400: { description: Invalid filterRegex (syntax error or exceeds max length) }
  *       401: { description: Unauthorized }
+ *       422: { description: filterRegex evaluation timed out (rejected to prevent ReDoS) }
+ *       429: { description: Too many concurrent filterRegex evaluations }
+ *       500: { description: Internal error evaluating filterRegex }
  */
 router.get('/eks/:awsAccount/:awsRegion/pod/:pod/:container/log', async (ctx, next) => {
   try {
@@ -778,14 +782,32 @@ router.get('/eks/:awsAccount/:awsRegion/pod/:pod/:container/log', async (ctx, ne
     let regResult = "";
     if (filterRegex) {
       try {
-        const re = new RegExp(filterRegex, "gm");
-        const regContents = result.match(re);
-        if (regContents && regContents.length > 0) {
-          regResult = regContents.join("\n");
-        }
+        // Evaluate the user-controlled regex in a worker thread with a hard
+        // timeout so a catastrophic-backtracking pattern (ReDoS) cannot block
+        // the shared event loop for other tenants. See server/regexFilter.js.
+        regResult = await filterLogByRegex(result, filterRegex, { flags: "gm" });
       } catch (regexErr) {
-        ctx.status = 400;
-        ctx.body = `Invalid filterRegex: ${regexErr.message}`;
+        switch (regexErr.code) {
+          case 'TIMEOUT':
+            ctx.status = 422;
+            ctx.body = 'filterRegex rejected: evaluation timed out';
+            break;
+          case 'BUSY':
+            ctx.status = 429;
+            ctx.body = 'Too many concurrent filterRegex evaluations, please retry';
+            break;
+          case 'INVALID_PATTERN':
+            // The message describes the caller's own pattern, so it is safe to echo.
+            ctx.status = 400;
+            ctx.body = `Invalid filterRegex: ${regexErr.message}`;
+            break;
+          default:
+            // WORKER_ERROR or any unexpected/unknown error — never echo the raw
+            // message (may leak server details); log server-side, return generic 500.
+            console.error('filterRegex evaluation error:', regexErr && regexErr.message);
+            ctx.status = 500;
+            ctx.body = 'Internal error evaluating filterRegex';
+        }
         return await next();
       }
     }

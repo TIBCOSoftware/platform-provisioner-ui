@@ -62,9 +62,42 @@ exports.init = function() {
   }
 };
 
+// Parsed YAML, keyed by resolved file path, invalidated when the file's mtime
+// or size changes. Both readYaml and readYamlAbsolute funnel through here, so
+// every config read benefits.
+//
+// Why: these files are read on the request path — tenantList.yaml on every
+// authenticated request (getTenantBasicAuth / getAccountBySsoUser), and the
+// tp-helm-charts index on every /helm-chart-version call. js-yaml parses
+// synchronously, so re-parsing them blocks the event loop. Measured on the
+// production pod: 81 MB of YAML parsed in 3 minutes — a 15 MB Helm index parsed
+// 5 times plus a 45 KB tenantList read 61 times — which stalled the process
+// long enough that it missed its readiness probe and was pulled out of the
+// Service endpoints, logging users out.
+//
+// This must NOT break ConfigMap hot-reload. Kubernetes mounts a ConfigMap as
+// `<file> -> ..data/<file>`, where `..data` is a symlink to a timestamped
+// directory; an update is published by writing a NEW directory and atomically
+// re-pointing `..data`. fs.statSync follows symlinks, so it reports the real
+// file behind `..data` and a publish always shows a new mtime. Invalidation is
+// immediate — the first request after the update already sees the new content,
+// with no TTL window to wait out. configmap.test.js reproduces that swap.
+//
+// The cached document is returned BY REFERENCE and must be treated as read-only
+// by callers; anything that needs to mutate it clones first (see getMockUser).
+const yamlCache = new Map();
+
 const readYaml = function(yamlFile) {
   try {
+    // Follows symlinks, so for a ConfigMap mount this stats the real file
+    // behind `..data`, not the symlink that never changes.
+    const stats = fs.statSync(yamlFile);
+    const cached = yamlCache.get(yamlFile);
+    if (cached && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) {
+      return cached.doc;
+    }
     const doc = yaml.load(fs.readFileSync(yamlFile, 'utf8'));
+    yamlCache.set(yamlFile, { mtimeMs: stats.mtimeMs, size: stats.size, doc });
     console.log('Loading YAML content from ' + yamlFile);
     return doc;
   } catch (e) {
@@ -85,15 +118,136 @@ exports.loadYamlContent = function(yamlFileContent) {
   return null;
 };
 
-exports.readYaml = function(yamlFileName, isFullPath = false) {
-  if (isFullPath) {
-    return readYaml(yamlFileName);
+/**
+ * Resolve a user-supplied file name to an absolute path that is guaranteed to
+ * stay inside `baseDir`. Returns null when the name is unsafe.
+ *
+ * TPSEC-80: the /file-content endpoint fed `fileName` straight into a path
+ * concat + fs.readFileSync. This keeps the traversal containment (parent-dir
+ * refs, absolute paths, backslashes and null bytes are rejected, and the
+ * resolved path must stay under `baseDir`). By default only a BARE file name is
+ * accepted; pass `allowSubdir` to also accept ONE level of menu sub-folder — the
+ * SaaS provisioner-config-cloud recipe layout, e.g. "menu-deploy/pp-x.yaml"
+ * (PCP-22615). Only recipe reads (readYaml) opt in; .md page content stays bare,
+ * so the fix does not widen the unauthenticated /page-content surface. Containment
+ * is lexical (path.resolve does not resolve symlinks) — the same posture as the
+ * original guard; the mounted config dir is ops-controlled and read-only. The
+ * unauthenticated /file-content endpoint's real gate is the menuContent allowlist
+ * (isServableConfigFile); this only contains.
+ * @param {string} baseDir - the directory the file must live in
+ * @param {string} fileName - the untrusted file name (bare, or one sub-folder deep if allowSubdir)
+ * @param {{allowSubdir?: boolean}} [opts] - allowSubdir: accept one menu sub-folder level
+ * @returns {string|null} absolute path inside baseDir, or null if unsafe
+ */
+function resolveWithinDir(baseDir, fileName, { allowSubdir = false } = {}) {
+  if (!baseDir || typeof baseDir !== 'string' || !fileName || typeof fileName !== 'string') {
+    return null;
   }
-  let yamlConfigFile = nconf.get('configmap:yamlConfigFolderPath') + yamlFileName;
-  if (isFromSource) {
-    yamlConfigFile = `${dataPath}/${yamlFileName}`;
+  // Reject NUL bytes, backslashes (Windows separator / trick) and absolute paths.
+  if (fileName.includes('\0') || /\\/.test(fileName) || path.isAbsolute(fileName)) {
+    return null;
+  }
+  // Recipe configs (readYaml, allowSubdir) may live ONE level deep in a menu
+  // sub-folder — the SaaS provisioner-config-cloud layout, e.g. "menu-deploy/pp-x.yaml"
+  // (PCP-22615). Every other caller (e.g. .md page content) stays bare. Require the
+  // allowed number of segments, none empty (blocks "//", leading/trailing "/"),
+  // none "." or ".." (blocks parent-dir traversal).
+  const segments = fileName.split('/');
+  const maxSegments = allowSubdir ? 2 : 1;
+  if (segments.length > maxSegments || segments.some((s) => s === '' || s === '.' || s === '..')) {
+    return null;
+  }
+  const resolvedBase = path.resolve(baseDir);
+  const resolved = path.resolve(resolvedBase, fileName);
+  // Defence in depth: the resolved path must stay strictly under baseDir.
+  if (resolved !== path.join(resolvedBase, fileName) ||
+      !resolved.startsWith(resolvedBase + path.sep)) {
+    return null;
+  }
+  return resolved;
+}
+exports.resolveWithinDir = resolveWithinDir;
+
+// Read a YAML config file by name — a bare name (e.g. "pp-generic-runner.yaml") or
+// one menu sub-folder deep (e.g. "menu-deploy/pp-x.yaml" — the SaaS layout,
+// PCP-22615), always contained to the config dir via resolveWithinDir. This is the
+// ONLY entry point that should ever see caller/user-supplied names — the containment
+// guard can no longer be toggled off by an argument (TPSEC-80 hardening). For an
+// already-resolved, trusted server-side path use readYamlAbsolute instead.
+exports.readYaml = function(yamlFileName) {
+  const baseDir = isFromSource ? dataPath : nconf.get('configmap:yamlConfigFolderPath');
+  const yamlConfigFile = resolveWithinDir(baseDir, yamlFileName, { allowSubdir: true });
+  if (!yamlConfigFile) {
+    console.error('Rejected unsafe YAML file name: ' + yamlFileName);
+    return null;
   }
   return readYaml(yamlConfigFile);
+};
+
+// Read a YAML file from an ALREADY-RESOLVED, trusted server-side absolute path
+// (e.g. downloadFolderPath + a sanitized helm-chart file name) — never raw user
+// input. Deliberately skips resolveWithinDir; the distinct name makes every
+// unguarded read greppable, so it cannot be reached by accident from a bare name.
+exports.readYamlAbsolute = function(resolvedPath) {
+  return readYaml(resolvedPath);
+};
+
+/**
+ * Collect the set of config file names that the menu config explicitly
+ * references (the `config` field on any menu item, at any depth). These are the
+ * only files the unauthenticated /file-content endpoint is allowed to serve —
+ * sensitive same-folder files (sso.yaml, tenantList.yaml, mockUser.yaml) are
+ * never menu-referenced, so they are excluded by construction. TPSEC-80.
+ * @returns {Set<string>} servable config file names
+ */
+// Memoized servable-file set, invalidated by the menuContent file's mtime. The
+// unauthenticated /file-content endpoint calls isServableConfigFile on EVERY
+// request; without this it would re-read + YAML-parse menuContent and re-walk the
+// tree each time — synchronous work an unauthenticated caller could drive on the
+// shared event loop. Rebuild only when the file changes (mtime differs).
+let servableFilesCache = null; // { mtimeMs, files }
+
+function menuContentMtimeMs() {
+  try {
+    return fs.statSync(menuContentPath).mtimeMs;
+  } catch (e) {
+    return null; // file missing/unreadable → don't serve from cache
+  }
+}
+
+exports.getServableConfigFiles = function() {
+  const mtimeMs = menuContentMtimeMs();
+  if (mtimeMs !== null && servableFilesCache && servableFilesCache.mtimeMs === mtimeMs) {
+    return servableFilesCache.files;
+  }
+  const menuContent = exports.getMenuContent();
+  const files = new Set();
+  const walk = (items) => {
+    if (!items) return;
+    for (const item of items) {
+      if (item.config) files.add(item.config);
+      if (item.items) walk(item.items);
+    }
+  };
+  if (menuContent && menuContent.menuConfig) {
+    walk(menuContent.menuConfig);
+  }
+  // Only cache a successful stat; a null mtime (missing file) rebuilds next time
+  // so a later-appearing menu is picked up.
+  if (mtimeMs !== null) {
+    servableFilesCache = { mtimeMs, files };
+  }
+  return files;
+};
+
+/**
+ * Whether `fileName` is a config file the menu config references, i.e. safe to
+ * serve via the unauthenticated /file-content endpoint. TPSEC-80.
+ * @param {string} fileName
+ * @returns {boolean}
+ */
+exports.isServableConfigFile = function(fileName) {
+  return !!fileName && exports.getServableConfigFiles().has(fileName);
 };
 
 exports.getTemplates = function() {
@@ -113,17 +267,32 @@ exports.getSsoConfig = function() {
 };
 
 exports.getMockUser = function() {
-  const mockUserData = readYaml(mockUserPath);
+  const cached = readYaml(mockUserPath);
+  // readYaml hands back the shared cached document, so clone the branch we are
+  // about to mutate — writing sessionIndex straight into it would poison the
+  // cache and give every later caller the same "fresh" session index.
+  // Spreading null still throws on the property access below, which preserves
+  // the original failure behaviour for a missing/unreadable mock user file.
+  const mockUserData = { ...cached, mockUser: { ...cached["mockUser"] } };
   mockUserData["mockUser"]["sessionIndex"] = "id" + (new Date()).getTime() + "." + Math.floor(Number(process.hrtime.bigint()) / 1e8);
   return mockUserData;
 };
 
 exports.getPageContent = function(mdFile) {
+  // TPSEC-80: /page-content/:content and the non-yaml branch of /file-content both
+  // reach this on the unauthenticated router. In production the path comes from a
+  // keyed nconf lookup (no concat, safe), but the isFromSource branch concatenated
+  // `mdFile` straight into a path — a `%2f`-encoded traversal read arbitrary .md
+  // files. Route the from-source lookup through resolveWithinDir so the whole
+  // file-read surface (not just /file-content) is contained.
   let configMapPath = nconf.get('configmap:md:' + mdFile);
   if (isFromSource) {
-    configMapPath = `${dataPath}/${mdFile}.md`;
+    // Bare-only (no allowSubdir): .md page content never lives in a sub-folder, so
+    // the PCP-22615 sub-path relaxation does NOT widen the unauthenticated
+    // /page-content surface — only recipe yaml (readYaml) opts into sub-folders.
+    configMapPath = resolveWithinDir(dataPath, `${mdFile}.md`);
   }
-  if (fs.existsSync(configMapPath)) {
+  if (configMapPath && fs.existsSync(configMapPath)) {
     return fs.readFileSync(configMapPath, 'utf8');
   } else {
     console.error('Error reading MD file: ' + mdFile);

@@ -17,8 +17,15 @@
 
 const crypto = require('crypto');
 
-const clients = new Map();
 const authCodes = new Map();
+
+// Bounds for public (unauthenticated) DCR input. Since redirect_uris and
+// client_name are signed verbatim into the client_id — a JWT that then travels as
+// a URL query param on /oauth/authorize — cap their count/size so a caller cannot
+// mint an oversized client_id (URL/header limits) or inflate verification cost.
+const MAX_REDIRECT_URIS = 10;
+const MAX_REDIRECT_URI_LENGTH = 2048;
+const MAX_CLIENT_NAME_LENGTH = 256;
 
 const deps = {
   configMap: require('../configmap'),
@@ -43,7 +50,9 @@ exports.getAuthorizationServerMetadata = function (baseUrl) {
     grant_types_supported: ['authorization_code', 'refresh_token'],
     code_challenge_methods_supported: ['S256'],
     token_endpoint_auth_methods_supported: ['none'],
-    scopes_supported: ['mcp'],
+    // offline_access advertises that the AS issues long-lived refresh tokens, so
+    // an MCP client can silently refresh instead of re-authenticating (PCP-22798).
+    scopes_supported: ['mcp', 'offline_access'],
   };
 };
 
@@ -52,18 +61,46 @@ exports.registerClient = function (body) {
     return { error: 'invalid_client_metadata', error_description: 'redirect_uris must be a non-empty array' };
   }
 
-  const clientId = crypto.randomUUID();
-  const client = {
+  if (
+    body.redirect_uris.length > MAX_REDIRECT_URIS ||
+    !body.redirect_uris.every(
+      (u) => typeof u === 'string' && u.length > 0 && u.length <= MAX_REDIRECT_URI_LENGTH,
+    )
+  ) {
+    return {
+      error: 'invalid_client_metadata',
+      error_description:
+        'redirect_uris must contain 1-' + MAX_REDIRECT_URIS + ' non-empty strings, each up to ' +
+        MAX_REDIRECT_URI_LENGTH + ' characters',
+    };
+  }
+
+  if (
+    body.client_name != null &&
+    (typeof body.client_name !== 'string' || body.client_name.length > MAX_CLIENT_NAME_LENGTH)
+  ) {
+    return {
+      error: 'invalid_client_metadata',
+      error_description: 'client_name must be a string up to ' + MAX_CLIENT_NAME_LENGTH + ' characters',
+    };
+  }
+
+  // The client_id is a stateless, signed JWT that self-encodes redirect_uris —
+  // no server-side client store, so a registration survives restarts/redeploys
+  // and never needs re-registration (PCP-22798, root cause 1).
+  const clientId = deps.jwt.createClientId({
+    redirect_uris: body.redirect_uris,
+    client_name: body.client_name,
+  });
+  return {
     client_id: clientId,
     redirect_uris: body.redirect_uris,
     client_name: body.client_name,
   };
-  clients.set(clientId, client);
-  return client;
 };
 
 exports.generateAuthCode = function (params) {
-  const client = clients.get(params.client_id);
+  const client = deps.jwt.verifyClientId(params.client_id);
   if (!client) {
     return { error: 'invalid_request', error_description: 'Unknown client_id' };
   }
@@ -136,9 +173,20 @@ exports.exchangeToken = function (body) {
   }
 
   if (body.grant_type === 'refresh_token') {
-    const payload = deps.jwt.consumeRefreshToken(body.refresh_token);
+    const payload = deps.jwt.verifyRefreshToken(body.refresh_token);
     if (!payload) {
       return { error: 'invalid_grant', error_description: 'Refresh token is invalid or expired' };
+    }
+
+    // Re-check authorization on every refresh. Since the refresh token is now
+    // stateless and long-lived, without this a deprovisioned user could keep
+    // minting access tokens for the full refresh lifetime (the old in-memory Maps
+    // used to drop that access on restart). Mirrors generateAuthCode's account
+    // check so revoking a user's accounts cuts off refresh within one access-token
+    // TTL — the practical revocation lever for stateless tokens.
+    const accounts = deps.configMap.getAccountBySsoUser(payload.email);
+    if (!accounts || accounts.length === 0) {
+      return { error: 'access_denied', error_description: 'No accounts found for this user' };
     }
 
     const accessToken = deps.jwt.createAccessToken({

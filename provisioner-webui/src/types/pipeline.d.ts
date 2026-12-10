@@ -43,6 +43,11 @@ export interface PIPELINE_OPTION {
   // when current reference is set, the target reference will be enabled,
   // this has higher priority than disableOtherFieldsWhenSet, better not to use both in the same option
   enableOtherFieldsWhenSet?: string[];
+  // array of other boolean field references; when the user changes this field, each target is set
+  // to this field's new active value (checked => true, unchecked => false). The user can still
+  // change a target afterwards. Not applied on load or YAML edits; non-boolean targets and targets
+  // currently disabled by a controlling field are ignored.
+  followOtherFieldsWhenChanged?: string[];
 
   // when true, this option is only visible if ENABLE_UNRELEASED_FEATURE=true is set on the server
   unreleasedFeature?: boolean;
@@ -89,6 +94,9 @@ export interface PIPELINE_RUN_INFO {
   name: string;
   pipeline: string;
   note: string;
+  // PCP-27736: from the run's labels; empty for older runs
+  instance: string;
+  tests: string[];
   namespace: string;
   account: string;
   region: string;

@@ -20,6 +20,10 @@ const configMap = require('../configmap');
 
 const k8s = require('../k8s');
 const utils = require('../utils');
+const authz = require('../authz');
+const failureAnalysis = require('../failureAnalysis');
+const testReports = require('../testReports');
+const runLabels = require('../runLabels');
 const { handleError } = require('../utils');
 
 const fs = require('fs');
@@ -111,8 +115,24 @@ router.get('/whoami', async (ctx, next) => {
 });
 
 secureRouter.get('/getAccountBySsoUser', async (ctx, next) => {
-  const email = ctx.query.email || "";
-  const account = configMap.getAccountBySsoUser(email);
+  // Always resolve the account from the authenticated session user, never a
+  // client-supplied email. Trusting ctx.query.email allowed any authenticated
+  // user to read another tenant's account/role bindings (horizontal IDOR).
+  const user = getSsoUser(ctx);
+  if (!user) {
+    ctx.status = 401;
+    await next();
+    return;
+  }
+  // A session principal without a usable email (e.g. a SAML profile that only
+  // carries nameID) cannot resolve account bindings — treat it as "no bindings"
+  // (403) rather than letting getAccountBySsoUser throw a 500 (TPSEC-107 follow-up).
+  if (typeof user.email !== 'string' || !user.email.trim()) {
+    ctx.status = 403;
+    await next();
+    return;
+  }
+  const account = configMap.getAccountBySsoUser(user.email);
   if (account.length) {
     ctx.body = account;
   } else {
@@ -144,6 +164,9 @@ router.get('/ui-properties', async (ctx, next) => {
   for (let key of envVariables) {
     envVarsList[key] = process.env[key] ? process.env[key] : '';
   }
+  // PCP-27736: derived from the create-by key's prefix, not set in the env
+  envVarsList.PIPELINE_TEMPLATE_LABEL_KEY_INSTANCE = runLabels.instanceLabelKey();
+  envVarsList.PIPELINE_TEMPLATE_LABEL_KEY_TESTS = runLabels.testsLabelKey();
   ctx.status = 200;
   ctx.body = envVarsList;
   next();
@@ -152,7 +175,12 @@ router.get('/ui-properties', async (ctx, next) => {
 router.get('/file-content', async (ctx, next) => {
   const fileName = ctx.query.fileName;
 
-  if (fileName) {
+  // TPSEC-80: /file-content is served on the unauthenticated public router.
+  // Only serve config files that the menu config explicitly references. This
+  // blocks path traversal (e.g. ../../../etc/rancher/k3s/k3s.yaml) AND direct
+  // reads of sensitive files that live in the same data folder (sso.yaml,
+  // tenantList.yaml, mockUser.yaml) but are never referenced by the menu.
+  if (fileName && configMap.isServableConfigFile(fileName)) {
     let pageContent;
     if (fileName.endsWith(".yaml") || fileName.endsWith(".yml")) {
       pageContent = configMap.readYaml(fileName);
@@ -192,6 +220,12 @@ router.get('/helm-chart-version', async (ctx, next) => {
     next();
     return;
   }
+  if (!utils.isAllowedHelmChartUrl(helmChartUrl)) {
+    ctx.status = 400;
+    ctx.body = "Invalid helmChartUrl: only https URLs from github.com or raw.githubusercontent.com are allowed.";
+    next();
+    return;
+  }
 
   const generated = ctx.query.generated;
   const fileName = utils.simpleHelmChartUrlToFileName(helmChartUrl);
@@ -199,7 +233,7 @@ router.get('/helm-chart-version', async (ctx, next) => {
 
   let fileResponse;
   if (fs.existsSync(filePath)) {
-    fileResponse = configMap.readYaml(filePath, true);
+    fileResponse = configMap.readYamlAbsolute(filePath);
   } else {
     try {
       const response = await utils.fetchHelmChartFile(helmChartUrl, token);
@@ -208,7 +242,7 @@ router.get('/helm-chart-version', async (ctx, next) => {
         fileResponse = configMap.loadYamlContent(response.data);
       }
     } catch (err) {
-      console.log("axios fetchHelmChartFile error: ", err.response.statusText);
+      console.log("axios fetchHelmChartFile error: ", err.response?.statusText || err.message);
     }
   }
   if (fileResponse) {
@@ -259,12 +293,18 @@ router.get('/get-helm-chart-file', async (ctx, next) => {
     next();
     return;
   }
+  if (!utils.isAllowedHelmChartUrl(helmChartUrl)) {
+    ctx.status = 400;
+    ctx.body = "Invalid helmChartUrl: only https URLs from github.com or raw.githubusercontent.com are allowed.";
+    next();
+    return;
+  }
 
   const fileName = utils.simpleHelmChartUrlToFileName(helmChartUrl);
   const filePath = configMap.downloadFolderPath + "/" + fileName;
   let fileResponse;
   if (fs.existsSync(filePath)) {
-    fileResponse = configMap.readYaml(filePath, true);
+    fileResponse = configMap.readYamlAbsolute(filePath);
   }
   let bodyData;
   try {
@@ -281,7 +321,7 @@ router.get('/get-helm-chart-file', async (ctx, next) => {
       ctx.status = response.status;
     }
   } catch (error) {
-    ctx.status = error.status;
+    ctx.status = error.statusCode || error.response?.status || 500;
     bodyData = error.message;
   }
   ctx.body = bodyData;
@@ -313,7 +353,8 @@ secureRouter.get('/accounts', async (ctx, next) => {
 
 secureRouter.get('/taskruns/:taskRunId', async (ctx, next) => {
   try {
-    const result = await k8s.getTaskRun(null, ctx.params);
+    // Authorize by the task run's account label; reuse the fetched task run.
+    const result = await authz.authorizeByTaskRun(getSsoUser(ctx), ctx.params.taskRunId);
     ctx.status = 200;
     ctx.body = result;
     await next();
@@ -333,7 +374,8 @@ secureRouter.get('/pipelines', async (ctx, next) => {
 
 secureRouter.get('/pipelineruns/:pipelineRunId', async (ctx, next) => {
   try {
-    const result = await k8s.getPipelineRun(null, ctx.params);
+    // Authorize by the run's account label; reuse the fetched run.
+    const result = await authz.authorizeByPipelineRun(getSsoUser(ctx), ctx.params.pipelineRunId);
     ctx.status = 200;
     ctx.body = result;
     await next();
@@ -343,8 +385,93 @@ secureRouter.get('/pipelineruns/:pipelineRunId', async (ctx, next) => {
   }
 });
 
+// AI failure analysis of a failed run (PCP-27520). ?summary=true returns only the
+// category and the first root-cause sentence for the status-page row.
+secureRouter.get('/pipelineruns/:pipelineRunId/analysis', async (ctx, next) => {
+  try {
+    // Authorize by the run's account label; reuse the fetched run.
+    const run = await authz.authorizeByPipelineRun(getSsoUser(ctx), ctx.params.pipelineRunId);
+    if (!failureAnalysis.isFailed(run.status)) {
+      ctx.status = 409;
+      ctx.body = { error: 409, message: 'The pipeline run has not failed' };
+    } else if (ctx.query?.summary === 'true') {
+      ctx.status = 200;
+      ctx.body = await failureAnalysis.getAnalysisSummary(run);
+    } else {
+      ctx.status = 200;
+      ctx.body = await failureAnalysis.getFailureAnalysis(run);
+    }
+    await next();
+  } catch(e) {
+    handleError(ctx, e, 'Error getFailureAnalysis');
+    await next();
+  }
+});
+
+// Post-install test reports of a run (PCP-27522): the list for the status page (each report
+// with a signed link for the caller, see testReports.js) and each report's bundle. The files
+// themselves are served on the public router (GET /test-report-files/:token/*path) because the
+// sandboxed step pages send no session cookie. Every request is authorized by the run's account.
+secureRouter.get('/pipelineruns/:pipelineRunId/test-reports', async (ctx, next) => {
+  try {
+    const user = getSsoUser(ctx);
+    const run = await authz.authorizeByPipelineRun(user, ctx.params.pipelineRunId);
+    ctx.status = 200;
+    ctx.body = await testReports.listForRun(run, user);
+    await next();
+  } catch(e) {
+    handleError(ctx, e, 'Error getTestReports');
+    await next();
+  }
+});
+
+// Send a report file (testReports.openFile / openBundle). No compression on a byte range or an
+// archive: a compressed 206 would not match its Content-Range.
+function sendTestReportFile(ctx, file) {
+  ctx.status = file.status;
+  for (const [name, value] of Object.entries(file.headers)) {
+    ctx.set(name, value);
+  }
+  if (file.status === 206 || file.headers['Content-Type'] === 'application/gzip' || file.headers['Content-Type'] === 'application/zip') {
+    ctx.compress = false;
+  }
+  ctx.body = file.body;
+}
+
+secureRouter.get('/pipelineruns/:pipelineRunId/test-report-bundles/:pkg/:runId', async (ctx, next) => {
+  try {
+    const run = await authz.authorizeByPipelineRun(getSsoUser(ctx), ctx.params.pipelineRunId);
+    sendTestReportFile(ctx, await testReports.openBundle(run, ctx.params.pkg, ctx.params.runId));
+  } catch(e) {
+    handleError(ctx, e, 'Error getTestReportBundle');
+    await next();
+  }
+});
+
+// A test report's files (PCP-27522), through the signed link the list handed out: no session
+// cookie needed (the sandboxed step pages send none), but the token's user is authorized
+// against the run's account on every request, as the cookie routes do. The reserved path
+// bundle.tar.gz is the report's bundle, through a bundle token only (PCP-28261: the MCP
+// listTestReports tool hands it out); a report token opens the report's files only.
+router.get('/test-report-files/:token/*path', async (ctx, next) => {
+  try {
+    const claims = testReports.verifyLink(ctx.params.token);
+    const target = testReports.linkTarget(claims, ctx.params.path);
+    const run = await authz.authorizeByPipelineRun({ email: claims.email }, claims.runName);
+    const file = target === 'bundle'
+      ? await testReports.openBundle(run, claims.pkg, claims.runId)
+      : await testReports.openFile(run, claims.pkg, claims.runId, ctx.params.path, ctx.get('Range'));
+    sendTestReportFile(ctx, file);
+  } catch(e) {
+    handleError(ctx, e, 'Error getTestReportFile');
+    await next();
+  }
+});
+
 secureRouter.post('/pipelineruns/:pipelineRunId', async (ctx, next) => {
   try {
+    // Authorize by the run's account label before cancelling it.
+    await authz.authorizeByPipelineRun(getSsoUser(ctx), ctx.params.pipelineRunId);
     const result = await k8s.stopPipelineRun(null, ctx.params);
     ctx.status = 202;
     ctx.body = result;
@@ -357,6 +484,8 @@ secureRouter.post('/pipelineruns/:pipelineRunId', async (ctx, next) => {
 
 secureRouter.delete('/pipelineruns/:pipelineRunId', async (ctx, next) => {
   try {
+    // Authorize by the run's account label before deleting it.
+    await authz.authorizeByPipelineRun(getSsoUser(ctx), ctx.params.pipelineRunId);
     const result = await k8s.deletePipelineRun(null, ctx.params);
     ctx.status = 202;
     ctx.body = result;
@@ -371,6 +500,9 @@ secureRouter.get('/pipelineruns', async (ctx, next) => {
   const labelSelector = ctx.query.labelSelector;
   try {
     const result = await k8s.getPipelineRuns(null, { labelSelector });
+    // Restrict to runs in accounts the caller is authorized for, so a
+    // client-supplied labelSelector can't enumerate other tenants' runs.
+    result.items = authz.filterItemsByAuthorizedAccount(getSsoUser(ctx), result.items);
     ctx.status = 200;
     ctx.body = result;
     await next();
@@ -382,6 +514,8 @@ secureRouter.get('/pipelineruns', async (ctx, next) => {
 
 secureRouter.get('/pod/:pod/:container/log', async (ctx, next) => {
   try {
+    // Authorize by the pod's account label before returning its log.
+    await authz.authorizeByPod(getSsoUser(ctx), ctx.params.pod);
     const follow = ctx.query?.follow?.toLowerCase() === 'true';
     const tailLines = ctx.query?.tailLines ? parseInt(ctx.query.tailLines, 10) : undefined;
     const result = await k8s.getContainerLog(ctx.params, follow, tailLines);

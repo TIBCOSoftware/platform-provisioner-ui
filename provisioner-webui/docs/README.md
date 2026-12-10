@@ -115,6 +115,21 @@ This file is used to define the additional input options of the pipeline.
     "2.0.0"
   ]
   ```
+-  [X]  Support for a checkbox that sets other checkboxes (`followOtherFieldsWhenChanged`).
+      ```yaml
+      - name: "Install tibco-cp-mcp-hub"
+        type: boolean
+        guiType: checkbox
+        reference: "meta.guiEnv.GUI_CP_INSTALL_PLATFORM_MCP_HUB"
+        followOtherFieldsWhenChanged: ["meta.guiEnv.GUI_TP_AGENT_ORCHESTRATOR_INSTALL"]
+      ```
+  * Note: `followOtherFieldsWhenChanged` is an array of other field references. When the user changes this field, each listed field is set to this field's new value: checked sets it to `true`, unchecked sets it to `false`. The user can still change a listed field afterwards.
+  * Note: it only runs on user input. Loading a recipe, switching steps, editing the YAML or pasting a saved config do not change the listed fields.
+  * Note: only `boolean` target fields are set; a listed field of any other type is ignored. A listed field that is currently disabled by another field's `enableOtherFieldsWhenSet` / `disableOtherFieldsWhenSet` is not changed either.
+  * Note: when `enableOtherFieldsWhenSet` re-enables a field that is listed in some field's `followOtherFieldsWhenChanged`, the field is restored from that source field's current value instead of the recipe default.
+  * Note: list a field in the `followOtherFieldsWhenChanged` of one source only. With several sources, each user change of a source still sets it, but the restore above uses the first source in menu order.
+  * Note: the listed fields may be in another group (step). They are not indented, because they are not enabled or disabled by this field. Do not list a field here that this field also enables or disables.
+
 -  [X]  Support for field mutual exclusion(will enable other fields if current field is set) from `3.1.5`.
   * Note: `enableOtherFieldsWhenSet` is support for any field type, it means when current filed is set, will enable other defined disabled fields.
   * Note: `enableOtherFieldsWhenSet` is an array, the value is other filed reference, example: `["installation.tibco.bw5ce", "installation.tibco.others"]`.
@@ -191,6 +206,7 @@ This file is used to define the additional input options of the pipeline.
 | checkbox                            | <pre>- name: "Is connect cic1"<br/>  type: boolean<br>  guiType: checkbox<br/>  reference: "installation.tibco.connectCic1"</pre>                                                                                                                                                                                                                                           | ![checkbox](images/option-checkbox.png)                           |
 | checkbox<br/>(disable other fields) | <pre>- name: "Is connect cic1"<br/>  type: boolean<br>  guiType: checkbox<br/>  reference: "installation.tibco.connectCic1"<br/>  disableOtherFieldsWhenSet: ["meta.fileContent", "networking.vpcs[1].cidrs"]</pre>                                                                                                                                                         | ![checkbox](images/option-disable-other-fields-when-set.png)      |
 | checkbox<br/>(enable other fields)  | <pre>- name: "Deploy and Provision BWCE"<br/>  type: boolean<br/>  guiType: checkbox<br/>  reference: "installation.tibco.bwce"<br/>  enableOtherFieldsWhenSet: ["installation.tibco.bw5ce", "installation.tibco.others"]</pre>                                                                                                                                             | ![checkbox](images/option-enable-other-fields-when-set.png)       |
+| checkbox<br/>(set other checkboxes) | <pre>- name: "Install tibco-cp-mcp-hub"<br/>  type: boolean<br/>  guiType: checkbox<br/>  reference: "meta.guiEnv.GUI_CP_INSTALL_PLATFORM_MCP_HUB"<br/>  followOtherFieldsWhenChanged: ["meta.guiEnv.GUI_TP_AGENT_ORCHESTRATOR_INSTALL"]</pre>                                                                                                                             | (no screenshot)                                                   |
 | textarea                            | <pre>- name: "Description<br/>  cic-gatekeeper:\n    enabled: false"<br/>  type: string<br>  guiType: textarea<br/>  lang: yaml<br/>  reference: "helmCharts[0].values.content"</pre>                                                                                                                                                                                       | ![textarea](images/option-textarea.png)                           |
 | multiselect                         | <pre>- name: "Multiselect<br/>  labels:<br/>    - "10.195.0.0/16"<br/>    - "10.195.0.0/17"<br/>  values:<br/>    - "10.195.0.0/16"<br/>    - "10.195.0.0/17"<br/>  type: array<br/>  guiType: multiselect<br/>  reference: "networking.vpcs[1].cidrs"</pre>                                                                                                                | ![multiselect](images/option-multiselect.png)                     |
 | radio                               | <pre>- name: "Radio<br/>  labels:<br/>    - "Install"<br/>    - "Upgrade"<br/>  values:<br/>    - "install"<br/>    - "upgrade"<br/>  type: string<br/>  guiType: radio<br/>  reference: "networking.vpcs[1].cidrs"</pre>                                                                                                                                                   | ![radio](images/option-radio.png)                                 |

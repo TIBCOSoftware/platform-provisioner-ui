@@ -80,4 +80,10 @@ menuConfig:
         url: "https://github.com/tibco/platform-provisioner-ui/tree/main/provisioner-webui/docs"  # External link to navigate when item is clicked.
         target: "_blank"        # Opens the link in a new tab.
         icon: 'pi pi-external-link'
+  # PCP-22615 test fixture: a one-level sub-folder config (mirrors the SaaS
+  # provisioner-config-cloud layout, menu-deploy/pp-xxx.yaml). No `url` => omitted
+  # from listRecipes; present only so isServableConfigFile covers a sub-path.
+  - label: "SaaS sub-folder recipe (PCP-22615 test fixture)"
+    config: menu-deploy/pp-sub.yaml
+    icon: 'pi pi-cog'
 

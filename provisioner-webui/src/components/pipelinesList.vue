@@ -42,7 +42,7 @@
   <Drawer
     v-model:visible="visiblePipelineDescription"
     :style="{ width: isShowYamlInPage ? 'calc(50vw)' : '50%' }"
-    :position="drawerPosition as 'left' | 'right'"
+    :position="drawerPosition"
     :blockScroll="true"
     :class="{ 'modal-mask-with-yaml': isShowYamlInPage }"
     class="pipeline-description"
@@ -92,7 +92,7 @@ const pipelineSelectOptions = computed(() =>
 );
 
 // for Drawer
-const drawerPosition = ref("right");
+const drawerPosition = ref<"left" | "right">("right");
 
 const showYamlEditor = () => {
   store.setIsShowingYamlEditor(true);

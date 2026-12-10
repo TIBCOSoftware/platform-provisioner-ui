@@ -173,6 +173,12 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   subscriptions.forEach((sub) => sub.unsubscribe());
+  // Closed within the debounce or while the YAML did not parse: the edit is dropped with the editor
+  // (the store keeps the last valid YAML), so release this editor's half of isEditingYaml, or
+  // Run / Status stay disabled until the editor is opened again.
+  if (store.yamlEditorPending) {
+    store.setIsEditingYaml(false);
+  }
 });
 
 // Expose editor to parent component's ref attribute

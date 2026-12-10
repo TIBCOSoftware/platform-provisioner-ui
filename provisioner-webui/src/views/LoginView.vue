@@ -72,7 +72,7 @@ import Button from "primevue/button";
 import InputText from "primevue/inputtext";
 import Password from "primevue/password";
 import { useRouter, useRoute } from "vue-router";
-import utils from "../utils";
+import utils, { getSafeCallbackUrl } from "../utils";
 
 const route = useRoute();
 const router = useRouter();
@@ -93,8 +93,10 @@ async function handleLocalLogin() {
       email: email.value,
       password: password.value,
     });
-    // Full page reload to re-initialize App.vue (navbar, menu, user state)
-    window.location.href = (route.query.callbackUrl as string) || "/";
+    // Full page reload to re-initialize App.vue (navbar, menu, user state).
+    // Sanitize callbackUrl to prevent an open redirect (TPSEC-117): only a
+    // same-origin relative path is honored, anything else falls back to "/".
+    window.location.href = getSafeCallbackUrl(route.query.callbackUrl);
   } catch (e: any) {
     loginError.value = e?.response?.data?.message || "Login failed";
   } finally {

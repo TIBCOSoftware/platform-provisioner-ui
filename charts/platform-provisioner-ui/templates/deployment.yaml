@@ -24,6 +24,7 @@ spec:
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
   {{- end }}
+  revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
   selector:
     matchLabels:
       {{- include "platform-provisioner-ui.selectorLabels" . | nindent 6 }}
@@ -85,12 +86,74 @@ spec:
               value: "{{ .Values.guiConfig.formAuthUser }}"
             - name: FORM_AUTH_PASSWORD
               value: "{{ .Values.guiConfig.formAuthPassword }}"
+            - name: REPORTS_S3_BUCKET
+              value: "{{ .Values.guiConfig.reportsS3Bucket }}"
+            - name: REPORTS_S3_REGION
+              value: "{{ .Values.guiConfig.reportsS3Region }}"
             - name: MCP_ENABLED
               value: "{{ .Values.guiConfig.mcpEnabled }}"
+            # MCP JWT signing secret. In order: an existing Kubernetes Secret
+            # (mcpJwtSecretRef); an inline value; a key derived from
+            # sso.pem.private (_signing.tpl); else empty => the server generates a
+            # random per-process secret, and every restart invalidates MCP clients.
             - name: MCP_JWT_SECRET
+            {{- if .Values.guiConfig.mcpJwtSecretRef.name }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.guiConfig.mcpJwtSecretRef.name | quote }}
+                  key: {{ required "guiConfig.mcpJwtSecretRef.key is required when .name is set" .Values.guiConfig.mcpJwtSecretRef.key | quote }}
+            {{- else if .Values.guiConfig.mcpJwtSecret }}
               value: "{{ .Values.guiConfig.mcpJwtSecret }}"
+            {{- else if include "platform-provisioner-ui.signing.enabled" . }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "platform-provisioner-ui.fullname" . }}-secret
+                  key: mcp-jwt-secret
+            {{- else }}
+              value: ""
+            {{- end }}
+            # koa-session signing key. Same order as MCP_JWT_SECRET above. A
+            # stable value keeps web sessions across restarts and is required
+            # when running more than one replica.
+            - name: SESSION_SECRET
+            {{- if .Values.guiConfig.sessionSecretRef.name }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.guiConfig.sessionSecretRef.name | quote }}
+                  key: {{ required "guiConfig.sessionSecretRef.key is required when .name is set" .Values.guiConfig.sessionSecretRef.key | quote }}
+            {{- else if .Values.guiConfig.sessionSecret }}
+              value: "{{ .Values.guiConfig.sessionSecret }}"
+            {{- else if include "platform-provisioner-ui.signing.enabled" . }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "platform-provisioner-ui.fullname" . }}-secret
+                  key: session-secret
+            {{- else }}
+              value: ""
+            {{- end }}
             - name: PLATFORM_PROVISIONER_UI_SERVICE_PORT
               value: "{{ .Values.service.port }}"
+            # Background refresh of the Helm repo index behind the chart-version
+            # pickers. OFF unless explicitly enabled: this is the only thing the
+            # UI does that reaches the internet on a timer, and many installs are
+            # air-gapped or egress-restricted.
+            - name: HELM_INDEX_REFRESH_ENABLED
+              value: {{ .Values.helmIndexRefresh.enabled | quote }}
+            - name: HELM_INDEX_REFRESH_URLS
+              value: {{ .Values.helmIndexRefresh.urls | quote }}
+            {{- if .Values.helmIndexRefresh.tokenSecretRef.name }}
+            - name: HELM_INDEX_REFRESH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.helmIndexRefresh.tokenSecretRef.name | quote }}
+                  key: {{ required "helmIndexRefresh.tokenSecretRef.key is required when .name is set" .Values.helmIndexRefresh.tokenSecretRef.key | quote }}
+                  # A missing Secret degrades the refresh (no token) rather than
+                  # keeping the whole UI from starting.
+                  optional: true
+            {{- else if .Values.helmIndexRefresh.token }}
+            - name: HELM_INDEX_REFRESH_TOKEN
+              value: {{ .Values.helmIndexRefresh.token | quote }}
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.service.port }}

@@ -1,3 +1,32 @@
+## [Unreleased]
+### Fixed
+- [PCP-27624] Status page: a run Tekton has not resolved yet (no `pipelineSpec` / conditions) no longer blanks every row after it; it shows as pending and is polled.
+- [PCP-27624] Status page: Stop no longer freezes the other Running rows; it refreshes only the stopped run. Collapsing a row whose log streams, a failed log stream, a failed poll (network, timeout, 5xx, 408, 429) or a hung request no longer stops a run's polling.
+- [PCP-27624] Status page: each log pane follows its own stream, and only while its user is at the bottom; task states no longer go backwards from overlapping task-run loads.
+- [PCP-27624] Failure analysis: S3 reads get connection/request timeouts and an overall deadline; the status page's summary request gets a browser timeout.
+
+## [3.5.1] - 2026-07-27
+_Security follow-up — chart 1.0.20, image appVersion 1.12.2._
+### Fixed
+- [TPSEC-164] Sweep expired MCP OAuth refresh tokens: add a periodic `setInterval(...).unref()` cleanup (and a pure `sweepExpiredRefreshTokens(now)` helper) that drops refresh tokens whose 30-day TTL has passed but were never consumed, so the in-memory `refreshTokens` Map is reclaimed instead of growing over the process lifetime. Mirrors the `sessions` cleanup in `server/mcp/server.js`. No change to token issue/verify/consume semantics.
+
+## [3.5.0] - 2026-07-27
+_Control Plane UI security hardening batch — chart 1.0.19, image appVersion 1.12.1._
+### Security
+- [TPSEC-76] Stop deriving the koa-session / MCP JWT signing key from the public `GIT_COMMIT`; read a secret `SESSION_SECRET` / `MCP_JWT_SECRET` (comma-separated for rotation) with a random per-process fallback (`server/secret.js`), and add Helm `secretKeyRef` support.
+- [TPSEC-79] Harden MCP JWT secret handling and pin verification to `HS256` (rejects `alg=none` / algorithm confusion); add regression tests.
+- [TPSEC-80] Fix unauthenticated file read via `fileName` path traversal — entry-point allowlist (`isServableConfigFile`) plus lexical containment (`resolveWithinDir`) on all file-serving routes.
+- [TPSEC-87] Fix unauthenticated full-URL SSRF via `helmChartUrl` — host allowlist (`isAllowedHelmChartUrl`, github.com / raw.githubusercontent.com only), https-only, no redirects.
+- [TPSEC-91] Enforce per-account authorization on MCP tools (`server/mcp/authz.js`); fail-closed, identity taken from the authenticated principal. Also bind an MCP session to its initializing user so a session id cannot be reused by another caller.
+- [TPSEC-107] Fix IDOR at `/getAccountBySsoUser` — resolve the SSO user from the authenticated session, never a client-supplied email.
+- [TPSEC-112] Mitigate ReDoS from a user-supplied `filterRegex` by running it in a worker thread with a hard timeout and output caps.
+- [TPSEC-117] Prevent post-login open redirect via `callbackUrl` — sanitize to same-origin root-relative paths (`getSafeCallbackUrl`) at the SAML ACS and client form-login sinks.
+### Fixed
+- Preserve deep-link return after login by generating a root-relative `callbackUrl` in the router guard (was an absolute URL, rejected by the open-redirect allowlist).
+- Return 403 (not 500) from `/getAccountBySsoUser` when the session principal has no usable email.
+- Emit a `console.warn` when `regexFilter` tail-truncates a very large log so the degraded (tail-only) behavior is observable.
+- Stub `vue-router` in the `yamlView` unit test so the run-confirm dialog tests pass.
+
 ## [3.4.0] - 2026-05-20
 ### Added
 - Add MCP (Model Context Protocol) server for Claude Code integration

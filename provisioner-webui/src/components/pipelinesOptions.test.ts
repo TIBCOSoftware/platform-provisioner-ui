@@ -19,6 +19,7 @@ import { setActivePinia, createPinia } from "pinia";
 import _ from "lodash";
 import pipelinesOptions from "./pipelinesOptions.vue";
 import { useMainStore } from "@/stores/store";
+import type { PIPELINE_OPTION } from "@/types/pipeline";
 
 vi.mock("../utils", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../utils")>();
@@ -425,5 +426,388 @@ describe("pipelinesOptions – dependent field toggle/reset", () => {
 
     // For a "Boolean" type, the inactive value must be false (not "").
     expect(dependent.value).toBe(false);
+  });
+
+  // Last value each reference handed to the store, i.e. what PipelineView writes into the YAML.
+  const recordStoreWrites = (store: ReturnType<typeof useMainStore>) => {
+    const written: Record<string, unknown> = {};
+    store.$onAction(({ name, args }) => {
+      if (name === "setPipelineOptionField") {
+        const opt = args[0] as PIPELINE_OPTION;
+        written[opt.reference] = opt.value;
+      }
+    });
+    return written;
+  };
+
+  it("does not drop a manual edit of another field made while a toggle write is pending", async () => {
+    const OTHER_REF = "meta.guiEnv.GUI_OTHER";
+    const options = [
+      ...buildOptions("disableOtherFieldsWhenSet"),
+      { value: "", name: "Other Field", type: "string", guiType: "input", reference: OTHER_REF }
+    ];
+    const { wrapper, store } = mountWithOptions(options);
+    const written = recordStoreWrites(store);
+
+    // The source disables (resets) the dependent; 250 ms later the user types in another field.
+    await wrapper.find('fieldset[data-reference="meta.guiEnv.GUI_SOURCE"] .stub-toggle').setValue(true);
+    await wrapper.vm.$nextTick();
+    await wrapper.vm.$nextTick();
+    vi.advanceTimersByTime(250);
+    await wrapper.find('fieldset[data-reference="' + OTHER_REF + '"] .stub-input-text').setValue("typed");
+    await wrapper.vm.$nextTick();
+    await wrapper.vm.$nextTick();
+    vi.advanceTimersByTime(2000);
+
+    expect(written["meta.guiEnv.GUI_SOURCE"]).toBe(true);
+    expect(written[DEPENDENT_REF]).toBe("");
+    expect(written[OTHER_REF]).toBe("typed");
+  });
+
+  describe("followOtherFieldsWhenChanged", () => {
+    const SOURCE_REF = "meta.guiEnv.GUI_FOLLOW_SOURCE";
+    const TARGET_REF = "meta.guiEnv.GUI_FOLLOW_TARGET";
+    const CONTROLLER_REF = "meta.guiEnv.GUI_FOLLOW_CONTROLLER";
+
+    const sourceOption = (value: boolean, follow: string[] = [TARGET_REF]) => ({
+      value,
+      name: "Follow Source",
+      type: "boolean",
+      guiType: "checkbox",
+      reference: SOURCE_REF,
+      followOtherFieldsWhenChanged: follow
+    });
+    const targetOption = (value: boolean) => ({
+      value,
+      name: "Follow Target",
+      type: "boolean",
+      guiType: "checkbox",
+      reference: TARGET_REF
+    });
+    const controllerOption = (value: boolean) => ({
+      value,
+      name: "Follow Controller",
+      type: "boolean",
+      guiType: "checkbox",
+      reference: CONTROLLER_REF,
+      enableOtherFieldsWhenSet: [TARGET_REF]
+    });
+
+    // Mount with one or more groups. The store holds a deep clone of every option, like
+    // PipelineView.vue does (setOriginalOptionsContent of all options across all groups).
+    const mountGroups = (groups: PIPELINE_OPTION[][], recipe: Record<string, unknown>) => {
+      const store = useMainStore();
+      store.setOriginalOptionsContent(_.cloneDeep(groups.flat()));
+      store.setOriginalRecipeContent({ meta: { guiEnv: recipe } });
+      const wrapper = mount(pipelinesOptions, {
+        props: {
+          isInValid: false,
+          isShowYamlInPage: false,
+          pipelineGroups: groups.map((options, i) => ({
+            index: i + 1,
+            title: "Step " + (i + 1),
+            description: "",
+            isValid: true,
+            options
+          }))
+        },
+        global: { stubs: emittingStubs }
+      });
+      return { wrapper, store };
+    };
+
+    const storeOption = (store: ReturnType<typeof useMainStore>, reference: string) =>
+      _.find(store.originalOptionsContent, { reference }) as PIPELINE_OPTION;
+
+    const toggleOf = (wrapper: ReturnType<typeof mount>, reference: string) =>
+      wrapper.find('fieldset[data-reference="' + reference + '"] .stub-toggle');
+
+    const userSets = async (wrapper: ReturnType<typeof mount>, reference: string, value: boolean) => {
+      await toggleOf(wrapper, reference).setValue(value);
+      await wrapper.vm.$nextTick();
+      await wrapper.vm.$nextTick();
+    };
+
+    it("sets the target to true when the user checks the source", async () => {
+      const { wrapper, store } = mountGroups([[sourceOption(false), targetOption(false)]], {
+        GUI_FOLLOW_SOURCE: false,
+        GUI_FOLLOW_TARGET: false
+      });
+
+      await userSets(wrapper, SOURCE_REF, true);
+
+      expect(storeOption(store, TARGET_REF).value).toBe(true);
+      // The target change goes through the same debounced emit as the enable/disable toggles.
+      vi.advanceTimersByTime(1000);
+      expect(store.changedPipelineOptionField.reference).toBe(TARGET_REF);
+      expect(store.changedPipelineOptionField.value).toBe(true);
+    });
+
+    it("sets the target to false when the user unchecks the source", async () => {
+      const { wrapper, store } = mountGroups([[sourceOption(true), targetOption(true)]], {
+        GUI_FOLLOW_SOURCE: true,
+        GUI_FOLLOW_TARGET: true
+      });
+
+      await userSets(wrapper, SOURCE_REF, false);
+
+      expect(storeOption(store, TARGET_REF).value).toBe(false);
+    });
+
+    it("keeps a value the user then sets on the target", async () => {
+      const { wrapper, store } = mountGroups([[sourceOption(false), targetOption(false)]], {
+        GUI_FOLLOW_SOURCE: false,
+        GUI_FOLLOW_TARGET: false
+      });
+
+      await userSets(wrapper, SOURCE_REF, true);
+      vi.advanceTimersByTime(1000);
+      expect(store.changedPipelineOptionField.value).toBe(true);
+      // In the app PipelineView writes the emitted value to the YAML and the target renders
+      // checked; mirror that on the stub checkbox so the user's uncheck is a real change.
+      (toggleOf(wrapper, TARGET_REF).element as HTMLInputElement).checked = true;
+
+      // The user unchecks the target on its own: that is the last change, nothing re-follows.
+      await userSets(wrapper, TARGET_REF, false);
+      vi.advanceTimersByTime(2000);
+      expect(store.changedPipelineOptionField.reference).toBe(TARGET_REF);
+      expect(store.changedPipelineOptionField.value).toBe(false);
+    });
+
+    it("does not touch the target on initial load or a programmatic (YAML) change", async () => {
+      const options = [sourceOption(true), targetOption(false)];
+      const { wrapper, store } = mountGroups([options], { GUI_FOLLOW_SOURCE: true, GUI_FOLLOW_TARGET: false });
+      await wrapper.vm.$nextTick();
+      expect(storeOption(store, TARGET_REF).value).toBe(false);
+
+      // A YAML edit / pasted config updates the option values in place (onYamlEditorChange);
+      // the deep pipelineGroups watcher then re-runs the step init, which must not follow.
+      options[0].value = false;
+      await wrapper.vm.$nextTick();
+      options[0].value = true;
+      await wrapper.vm.$nextTick();
+      vi.advanceTimersByTime(2000);
+
+      expect(storeOption(store, TARGET_REF).value).toBe(false);
+      expect(store.changedPipelineOptionField.reference).not.toBe(TARGET_REF);
+    });
+
+    it("ignores a non-boolean target", async () => {
+      const stringTarget = { value: "keep-me", name: "String Target", type: "string", guiType: "input", reference: TARGET_REF };
+      const { wrapper, store } = mountGroups([[sourceOption(false), stringTarget]], {
+        GUI_FOLLOW_SOURCE: false,
+        GUI_FOLLOW_TARGET: "keep-me"
+      });
+
+      await userSets(wrapper, SOURCE_REF, true);
+      vi.advanceTimersByTime(2000);
+
+      expect(storeOption(store, TARGET_REF).value).toBe("keep-me");
+      expect(store.changedPipelineOptionField.reference).not.toBe(TARGET_REF);
+    });
+
+    it("follows into a target that lives in another group", async () => {
+      const { wrapper, store } = mountGroups([[sourceOption(false)], [targetOption(false)]], {
+        GUI_FOLLOW_SOURCE: false,
+        GUI_FOLLOW_TARGET: false
+      });
+
+      await userSets(wrapper, SOURCE_REF, true);
+      vi.advanceTimersByTime(1000);
+
+      expect(storeOption(store, TARGET_REF).value).toBe(true);
+      expect(store.changedPipelineOptionField.reference).toBe(TARGET_REF);
+      expect(store.changedPipelineOptionField.value).toBe(true);
+    });
+
+    it("skips a target that a controlling field currently holds disabled", async () => {
+      const { wrapper, store } = mountGroups([[sourceOption(false)], [controllerOption(false), targetOption(false)]], {
+        GUI_FOLLOW_SOURCE: false,
+        GUI_FOLLOW_CONTROLLER: false,
+        GUI_FOLLOW_TARGET: false
+      });
+      store.setYamlEditorContent({
+        meta: { guiEnv: { GUI_FOLLOW_SOURCE: false, GUI_FOLLOW_CONTROLLER: false, GUI_FOLLOW_TARGET: false } }
+      });
+
+      await userSets(wrapper, SOURCE_REF, true);
+      vi.advanceTimersByTime(1000);
+
+      expect(storeOption(store, TARGET_REF).value).toBe(false);
+      expect(store.changedPipelineOptionField.reference).not.toBe(TARGET_REF);
+    });
+
+    it("restores a re-enabled target from its follow source instead of the recipe default", async () => {
+      const { wrapper, store } = mountGroups([[sourceOption(true)], [controllerOption(false), targetOption(false)]], {
+        GUI_FOLLOW_SOURCE: false,
+        GUI_FOLLOW_CONTROLLER: false,
+        GUI_FOLLOW_TARGET: false
+      });
+      // The source is checked in the live form; the recipe default of the target is false.
+      store.setYamlEditorContent({
+        meta: { guiEnv: { GUI_FOLLOW_SOURCE: true, GUI_FOLLOW_CONTROLLER: false, GUI_FOLLOW_TARGET: false } }
+      });
+
+      await userSets(wrapper, CONTROLLER_REF, true);
+
+      expect(storeOption(store, TARGET_REF).value).toBe(true);
+    });
+
+    it("keeps the source's last value when the user unchecks it before the follow write lands", async () => {
+      const { wrapper, store } = mountGroups([[sourceOption(false), targetOption(false)]], {
+        GUI_FOLLOW_SOURCE: false,
+        GUI_FOLLOW_TARGET: false
+      });
+      const written = recordStoreWrites(store);
+
+      await userSets(wrapper, SOURCE_REF, true);
+      vi.advanceTimersByTime(250);
+      await userSets(wrapper, SOURCE_REF, false);
+      vi.advanceTimersByTime(2000);
+
+      // The form shows the source unchecked, so the YAML must say false for both fields.
+      expect(written[SOURCE_REF]).toBe(false);
+      expect(written[TARGET_REF]).toBe(false);
+    });
+
+    it("keeps a manual uncheck of the target made before the follow write lands", async () => {
+      const { wrapper, store } = mountGroups([[sourceOption(false), targetOption(false)]], {
+        GUI_FOLLOW_SOURCE: false,
+        GUI_FOLLOW_TARGET: false
+      });
+      const written = recordStoreWrites(store);
+
+      await userSets(wrapper, SOURCE_REF, true);
+      vi.advanceTimersByTime(100);
+      // The target already shows checked (it followed); the user unchecks it by hand.
+      (toggleOf(wrapper, TARGET_REF).element as HTMLInputElement).checked = true;
+      await userSets(wrapper, TARGET_REF, false);
+      vi.advanceTimersByTime(2000);
+
+      expect(written[SOURCE_REF]).toBe(true);
+      expect(written[TARGET_REF]).toBe(false);
+    });
+
+    it("keeps isEditingYaml true while any field is pending and false once all have landed", async () => {
+      const OTHER_REF = "meta.guiEnv.GUI_FOLLOW_OTHER";
+      const other = { value: "", name: "Other Field", type: "string", guiType: "input", reference: OTHER_REF };
+      const { wrapper, store } = mountGroups([[sourceOption(false), targetOption(false), other]], {
+        GUI_FOLLOW_SOURCE: false,
+        GUI_FOLLOW_TARGET: false,
+        GUI_FOLLOW_OTHER: ""
+      });
+      const written = recordStoreWrites(store);
+
+      await userSets(wrapper, SOURCE_REF, true);
+      expect(store.isEditingYaml).toBe(true);
+      vi.advanceTimersByTime(100);
+      await wrapper.find('fieldset[data-reference="' + OTHER_REF + '"] .stub-input-text').setValue("typed");
+      await wrapper.vm.$nextTick();
+      await wrapper.vm.$nextTick();
+
+      // At 210 ms the source and the target have landed, the other field (typed at 100 ms) has not.
+      vi.advanceTimersByTime(110);
+      expect(written[SOURCE_REF]).toBe(true);
+      expect(written[TARGET_REF]).toBe(true);
+      expect(written[OTHER_REF]).toBeUndefined();
+      expect(store.isEditingYaml).toBe(true);
+
+      // At 310 ms everything has landed.
+      vi.advanceTimersByTime(100);
+      expect(written[OTHER_REF]).toBe("typed");
+      expect(store.isEditingYaml).toBe(false);
+    });
+
+    // The YAML lags the form by the 200 ms debounce, so follow / disable must be judged by the
+    // values the form holds right now. In these tests the YAML never catches up (no PipelineView).
+    describe("judged by the form's current values, not the lagging YAML", () => {
+      const recipe = { GUI_FOLLOW_SOURCE: false, GUI_FOLLOW_CONTROLLER: true, GUI_FOLLOW_TARGET: true };
+
+      it("skips the target when the user unchecked its controller just before checking the source", async () => {
+        const { wrapper, store } = mountGroups([[sourceOption(false)], [controllerOption(true), targetOption(true)]], recipe);
+        store.setYamlEditorContent({ meta: { guiEnv: { ...recipe } } });
+        const written = recordStoreWrites(store);
+
+        await userSets(wrapper, CONTROLLER_REF, false);
+        vi.advanceTimersByTime(100);
+        await userSets(wrapper, SOURCE_REF, true);
+        vi.advanceTimersByTime(2000);
+
+        // The target's fieldset is disabled, so it must keep the inactive value.
+        expect(written[CONTROLLER_REF]).toBe(false);
+        expect(written[TARGET_REF]).toBe(false);
+      });
+
+      it("follows into the target when the user checked its controller just before the source", async () => {
+        const start = { GUI_FOLLOW_SOURCE: false, GUI_FOLLOW_CONTROLLER: false, GUI_FOLLOW_TARGET: false };
+        const { wrapper, store } = mountGroups([[sourceOption(false)], [controllerOption(false), targetOption(false)]], start);
+        store.setYamlEditorContent({ meta: { guiEnv: { ...start } } });
+        const written = recordStoreWrites(store);
+
+        await userSets(wrapper, CONTROLLER_REF, true);
+        vi.advanceTimersByTime(100);
+        await userSets(wrapper, SOURCE_REF, true);
+        vi.advanceTimersByTime(2000);
+
+        expect(written[TARGET_REF]).toBe(true);
+      });
+
+      it("restores a re-enabled target from a source the user checked just before", async () => {
+        const start = { GUI_FOLLOW_SOURCE: false, GUI_FOLLOW_CONTROLLER: false, GUI_FOLLOW_TARGET: false };
+        const { wrapper, store } = mountGroups([[sourceOption(false)], [controllerOption(false), targetOption(false)]], start);
+        store.setYamlEditorContent({ meta: { guiEnv: { ...start } } });
+        const written = recordStoreWrites(store);
+
+        // The source is checked while the controller holds the target disabled (no follow),
+        // then the controller re-enables the target before the source reached the YAML.
+        await userSets(wrapper, SOURCE_REF, true);
+        vi.advanceTimersByTime(100);
+        await userSets(wrapper, CONTROLLER_REF, true);
+        vi.advanceTimersByTime(2000);
+
+        expect(written[TARGET_REF]).toBe(true);
+      });
+    });
+
+    it("treats a source declared with a non-lowercase type ('Boolean') as a boolean", async () => {
+      const source = { ...sourceOption(false), type: "Boolean" };
+      const { wrapper, store } = mountGroups([[source, targetOption(false)]], {
+        GUI_FOLLOW_SOURCE: false,
+        GUI_FOLLOW_TARGET: false
+      });
+      const written = recordStoreWrites(store);
+
+      await userSets(wrapper, SOURCE_REF, true);
+      vi.advanceTimersByTime(1000);
+
+      expect(written[TARGET_REF]).toBe(true);
+    });
+
+    it("clears its pending writes and isEditingYaml when it unmounts mid-debounce", async () => {
+      const { wrapper, store } = mountGroups([[sourceOption(false), targetOption(false)]], {
+        GUI_FOLLOW_SOURCE: false,
+        GUI_FOLLOW_TARGET: false
+      });
+
+      await userSets(wrapper, SOURCE_REF, true);
+      expect(store.isEditingYaml).toBe(true);
+      wrapper.unmount();
+
+      // The cancelled writes never land, so nothing may keep Run / Copy disabled on the next page.
+      expect(store.isEditingYaml).toBe(false);
+      expect(store.pendingOptionValues).toEqual({});
+    });
+
+    it("leaves isEditingYaml alone on unmount when it set nothing pending", () => {
+      const { wrapper, store } = mountGroups([[sourceOption(false), targetOption(false)]], {
+        GUI_FOLLOW_SOURCE: false,
+        GUI_FOLLOW_TARGET: false
+      });
+      // e.g. the YAML editor's own debounce is running.
+      store.setIsEditingYaml(true);
+      wrapper.unmount();
+
+      expect(store.isEditingYaml).toBe(true);
+    });
   });
 });

@@ -1,0 +1,9 @@
+# Test fixture for PCP-22615 — mirrors the SaaS provisioner-config-cloud sub-folder
+# layout (menu-deploy/pp-xxx.yaml). Only needs to parse to an object for the
+# readYaml sub-folder regression test; not a real recipe.
+apiVersion: v1
+kind: Recipe
+meta:
+  guiEnv:
+    note: pcp-22615-subfolder-fixture
+recipe: {}
