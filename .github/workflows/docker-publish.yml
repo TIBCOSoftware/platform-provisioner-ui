@@ -92,8 +92,15 @@ jobs:
 
       # On a v* tag, also publish a GitHub Release (auto-generated notes).
       # Runs only after the release image is pushed.
+      # Uses the runner's gh CLI: third-party release actions (e.g. softprops/action-gh-release)
+      # are not on the org's Actions allow-list and fail the whole workflow at startup.
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists; skipping"
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+          fi
