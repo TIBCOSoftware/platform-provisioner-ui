@@ -35,7 +35,7 @@
   },
   "dependencies": {
     "@aws-sdk/client-s3": "3.1158.0",
-    "@kubernetes/client-node": "1.1.0",
+    "@kubernetes/client-node": "1.4.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@node-saml/passport-saml": "5.1.0",
     "@primevue/themes": "4.0.7",
